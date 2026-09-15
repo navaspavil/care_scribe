@@ -7,11 +7,15 @@ of the host Python version.
 
 ## Status
 
-Phase 1 is implemented: configuration, private storage, database, worker, health
-endpoint, tests, and CI. The `/api/v2/` namespace is reserved but has no endpoints
-yet. Session authentication, uploads, attachment metadata, transcription,
-extraction, retries, accounting, and webhooks are not implemented. Django admin
-currently contains only Django's built-in authentication models.
+Phase 1 provides configuration, private storage, database, worker, health checks,
+tests, and CI. Phase 2 adds account/session credentials, the batch session API,
+whole-file audio attachments, idempotency, and durable processing with recovery.
+Django admin now also manages accounts and can disable or expire API tokens.
+
+Real model adapters are deliberately not implemented yet. A committed session
+currently reaches `failed`, with output error code `pipeline_not_configured`.
+It never produces simulated clinical results in the running application. Tests
+inject synthetic providers to verify successful and partially failed workflows.
 
 The HTTP application uses WSGI only: Django runserver locally and Gunicorn in
 the production image. Celery executes background jobs independently of the HTTP
@@ -38,10 +42,18 @@ dependency readiness. `make smoke` checks PostgreSQL, Redis, a real Celery worke
 and shared storage by writing synthetic bytes and verifying their digest in the
 worker. It deletes that probe object afterward.
 
+With the default unconfigured pipeline, the smoke command also creates a synthetic
+session, commits it, dispatches its outbox record to a real worker, and checks its
+explicit unavailable-provider result and duplicate-job handling. Synthetic records
+and attachments are removed afterward; no credentials are printed or model APIs
+contacted. Run this command in a local/test environment, not against patient data.
+
 Services use a dedicated `scribe-be` Compose project. Default loopback ports are
 8001 (API), 5434 (PostgreSQL), and 6381 (Redis), avoiding CARE's defaults. Override
 `SCRIBE_PORT`, `POSTGRES_PORT`, or `REDIS_PORT` in `.env` or the shell if occupied.
-The migration service runs before the API and worker start.
+The migration service runs before the API, worker, and scheduler start. One Celery
+Beat scheduler periodically dispatches the outbox relay; it must stay running for
+automatic processing and recovery. The scheduler has no readiness probe yet.
 
 ```sh
 make test
@@ -96,9 +108,132 @@ addressing. S3 configuration is available but has not been tested against a live
 bucket. Signed URL generation must only be invoked after authorization when a
 download endpoint is implemented.
 
-The upcoming attachment layer must preserve Medispeak's whole-file, byte-chunk,
-and standalone-segment storage behavior, source precedence, limits, and retention
-semantics. This foundation does not claim that compatibility is implemented yet.
+Whole-file uploads now persist original bytes, filename, normalized content type,
+and byte size in private storage with opaque keys. The combined whole-file limit
+is 25 MiB. Multiple attachments remain stored; processing reads the first one,
+matching Medispeak. It does not concatenate independent files or transcode them.
+Workers use a temporary file with the original extension (or a MIME-derived
+extension), then remove that temporary copy. Original attachments remain stored.
+Ordinary database errors during upload trigger removal of the new blob. A process
+crash during storage/DB coordination can still leave an orphan; a general orphan
+sweeper and audited purge lifecycle are not implemented.
+
+The 24-hour upload/commit expiry does not delete audio or prevent account-side
+reads. MIME allowlisting checks the declared type; media decoding and duration
+validation require the provider/media phase. Byte chunks, standalone segments,
+assembled chunk recordings, playback/download, and full retention/deletion
+compatibility remain later work. Do not treat this as complete storage parity yet.
+
+## Phase 2 API
+
+All paths below are relative to `/api/v2`, without a trailing slash.
+
+| Method | Path                           | Behavior                                      |
+| ------ | ------------------------------ | --------------------------------------------- |
+| POST   | `/scribe_sessions`             | Create a session and output declarations; 201 |
+| GET    | `/scribe_sessions`             | Account-only list, newest first, limit/offset |
+| GET    | `/scribe_sessions/{id}`        | Read progress and outputs; 200/202/206        |
+| POST   | `/scribe_sessions/{id}/audio`  | Multipart field `audio`; store only; 200      |
+| POST   | `/scribe_sessions/{id}/commit` | Atomically create a run and outbox event; 202 |
+| POST   | `/scribe_sessions/{id}/tokens` | Mint a short-lived browser credential; 201    |
+
+Create accepts transcript outputs, inline form fields, and note prompt text. Field
+keys must be unique; select fields need enum options. Saved page references,
+document modality, and nonempty callbacks currently receive explicit 422 errors
+because those features are not available. Invalid enum values are rejected rather
+than reproducing Rails' permissive coercions.
+
+Account tokens start with `msk_live_`, are generated randomly, and are stored only
+as SHA-256 digests. Disabled/expired tokens and disabled accounts are refused.
+Provision a local account and capture the reveal-once credential in your own
+terminal without printing it:
+
+```sh
+export MSK_TOKEN="$(docker compose exec -T backend python manage.py issue_api_token --new-account 'Local Clinic')"
+```
+
+Use `--account-id ID` instead to issue a token for an existing active account.
+Treat shell environment access and terminal history as sensitive. No account or
+token is auto-provisioned at startup. Send `Authorization: Bearer <token>`.
+
+Browser tokens start with `mss_`, are restricted to one session, and last at most
+15 minutes, capped at session expiry. They can read, upload, and commit that
+session but cannot create/list sessions or mint tokens. Django signing is used,
+not Rails MessageVerifier encoding; old Rails browser tokens are not accepted.
+Account token revocation does not revoke already-minted browser tokens; they
+expire independently, while disabling the account blocks both credential classes.
+Missing/invalid credentials produce an empty 401 body; foreign sessions return 404.
+
+Example session declaration:
+
+```json
+{
+    "modality": "audio",
+    "outputs": [
+        { "type": "transcript" },
+        {
+            "type": "form",
+            "fields": [
+                {
+                    "key": "complaint",
+                    "type": "string",
+                    "description": "Explicit presenting complaint"
+                }
+            ]
+        }
+    ]
+}
+```
+
+`Idempotency-Key` applies to account-token create and commit calls. Create hashes
+the exact request bytes: whitespace changes cause a conflict with a reused key.
+The replay response is persisted in the same transaction as its application
+writes. Concurrent in-progress requests return 409. Session-token requests ignore
+the header, matching Medispeak. Keys expire after 24 hours; expired sessions cannot
+replay a commit. Recommit of failed/partial sessions creates a new internal run
+and reuses successful outputs and any existing transcript. It is distinct from
+the explicit `/retry` endpoint, which is not implemented yet.
+
+## Durable Processing
+
+Commit locks the session, checks state/source/expiry, and atomically persists
+`processing`, a uniquely numbered run, and its outbox event in PostgreSQL. No
+broker or model call runs inside the commit request. Two racing commits cannot
+create two active runs. Upload size checks and attachment writes hold the same
+session lock to serialize against commit and other uploads.
+
+The scheduler requests outbox delivery every five seconds. Dispatch reservations
+last 30 seconds; failed publication becomes eligible after five seconds. Unclaimed
+deliveries remain eligible for redelivery, and expired worker leases can be
+reclaimed. Workers renew ownership between stages; the lease is derived from
+four times the larger configured model timeout plus 60 seconds (540 seconds with
+the defaults). Future provider stages must enforce their bounded call budgets.
+Three processing attempts per run are allowed; a subsequent recovery claim
+finishes unfinished outputs with `worker_retry_exhausted` instead of calling a
+provider again. This is separate from future user-requested retry limits.
+
+No database lock is held during provider execution. Writes require current lease
+ownership, so a stale worker cannot replace a newer result. Completed duplicate
+jobs are no-ops. A persisted transcript is shared; transcript echoes precede
+sequential form/note processing. Output failures are isolated, and status rolls up
+to completed, partial, or failed. Successful outputs survive recommit.
+
+The generic worker path is verified using test-only synthetic providers. Runtime
+defaults always report `pipeline_not_configured` until real adapters are added.
+Per-session usage fields are zero-valued placeholders, not measured usage or
+prices. No rate limits, quotas, credit admission, accounting, model fallback,
+JSON Schema result validation/repair, or clinical accuracy claims are implemented.
+Internal run recovery is tested; it is not exactly-once external model execution.
+
+## Verification
+
+The phase includes 26 Django tests on PostgreSQL covering authentication, token
+scope/expiry, idempotency, upload bytes/limits/rollback, session status codes,
+duplicate tasks, outbox publication failure, stale leases, transcript reuse,
+output isolation, and atomic finalization. Threaded transaction tests exercise
+concurrent commits, uploads, and idempotency claims using separate DB connections.
+`make smoke` uses real Redis/Celery processes; unit tests do not contact providers.
+Run `make test-coverage`, `make lint`, and `make checkmigration` for the CI gates.
 
 ## Deployment Boundary
 
@@ -118,13 +253,14 @@ docker build --target production -f docker/Dockerfile -t scribe-be:production .
 ```
 
 Deployment requires `DJANGO_SECRET_KEY`, `DJANGO_ALLOWED_HOSTS`, database/broker
-URLs, storage configuration, migrations, a separately launched Celery worker,
+URLs, storage configuration, migrations, separately launched Celery worker and scheduler,
 and HTTPS termination. SSL redirect and secure cookies are enabled. Configure
 trusted proxy handling for the actual deployment; forwarded headers are not
 trusted by default. Admin static assets need collection and reverse-proxy serving.
 API and worker instances must access the same durable storage. Multiple hosts
 require shared storage or S3, not unrelated local disks.
 
-Job ownership, a transactional outbox, recovery, provider calls, production
-observability, and Medispeak API compatibility are later phases. Redis AOF alone
-does not guarantee database-to-queue atomicity or exactly-once execution.
+Provider calls, production observability/load testing, and full Medispeak API
+compatibility remain later phases. The database outbox enables eventual recovery
+when the broker returns; Redis AOF alone does not guarantee that boundary or
+exactly-once execution. This is not a production-ready Medispeak replacement yet.

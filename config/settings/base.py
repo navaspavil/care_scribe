@@ -19,6 +19,8 @@ INSTALLED_APPS = [
     "django.contrib.staticfiles",
     "rest_framework",
     "scribe.core",
+    "scribe.accounts",
+    "scribe.sessions",
 ]
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
@@ -96,6 +98,16 @@ CELERY_RESULT_SERIALIZER = "json"
 CELERY_TIMEZONE = TIME_ZONE
 CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
 CELERY_RESULT_EXPIRES = 3600
+CELERY_BROKER_CONNECTION_TIMEOUT = 3
+CELERY_BROKER_TRANSPORT_OPTIONS = {"socket_connect_timeout": 3, "socket_timeout": 3}
+CELERY_BEAT_SCHEDULE = {
+    "relay-scribe-outbox": {
+        "task": "scribe.sessions.tasks.relay_outbox",
+        "schedule": 5.0,
+    }
+}
+SCRIBE_PIPELINE_BACKEND = "scribe.sessions.pipeline.UnconfiguredPipeline"
+SCRIBE_RUN_MAX_ATTEMPTS = 3
 REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
     "DEFAULT_AUTHENTICATION_CLASSES": [],
@@ -114,3 +126,4 @@ EXTRACTION_BASE_URL = env(
 EXTRACTION_MODEL = env("EXTRACTION_MODEL", default="openai/gpt-oss-120b")
 EXTRACTION_API_KEY = env("EXTRACTION_API_KEY", default=env("GROQ_API_KEY", default=""))
 EXTRACTION_TIMEOUT_SECONDS = env.int("EXTRACTION_TIMEOUT_SECONDS", default=120)
+SCRIBE_RUN_LEASE_SECONDS = 4 * max(STT_TIMEOUT_SECONDS, EXTRACTION_TIMEOUT_SECONDS) + 60

@@ -96,6 +96,23 @@ services:
       timeout: 10s
       retries: 10
 
+  scheduler:
+    <<: *app
+    command:
+      [
+        "celery",
+        "-A",
+        "config",
+        "beat",
+        "--loglevel=INFO",
+        "--schedule=/tmp/celerybeat-schedule",
+      ]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
 volumes:
   postgres-data:
   redis-data:
