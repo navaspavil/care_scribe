@@ -13,6 +13,11 @@ yet. Session authentication, uploads, attachment metadata, transcription,
 extraction, retries, accounting, and webhooks are not implemented. Django admin
 currently contains only Django's built-in authentication models.
 
+The HTTP application uses WSGI only: Django runserver locally and Gunicorn in
+the production image. Celery executes background jobs independently of the HTTP
+server interface. The planned upload/commit/poll workflow does not require ASGI.
+Revisit ASGI if WebSockets or async streaming become explicit requirements.
+
 The compatibility references remain in the parent directory:
 
 - [Implementation guide](../medispeak-python-implementation-guide.md)

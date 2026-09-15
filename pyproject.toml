@@ -22,4 +22,4 @@ line-ending = "lf"
 [tool.coverage.run]
 branch = true
 source = ["scribe", "config"]
-omit = ["*/tests/*", "config/asgi.py", "config/wsgi.py"]
+omit = ["*/tests/*", "config/wsgi.py"]
