@@ -106,7 +106,7 @@ CELERY_BEAT_SCHEDULE = {
         "schedule": 5.0,
     }
 }
-SCRIBE_PIPELINE_BACKEND = "scribe.sessions.pipeline.UnconfiguredPipeline"
+SCRIBE_PIPELINE_BACKEND = "scribe.sessions.pipeline.OpenAICompatiblePipeline"
 SCRIBE_RUN_MAX_ATTEMPTS = 3
 REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
@@ -126,4 +126,8 @@ EXTRACTION_BASE_URL = env(
 EXTRACTION_MODEL = env("EXTRACTION_MODEL", default="openai/gpt-oss-120b")
 EXTRACTION_API_KEY = env("EXTRACTION_API_KEY", default=env("GROQ_API_KEY", default=""))
 EXTRACTION_TIMEOUT_SECONDS = env.int("EXTRACTION_TIMEOUT_SECONDS", default=120)
+EXTRACTION_RESPONSE_FORMAT = env("EXTRACTION_RESPONSE_FORMAT", default="json_schema")
+EXTRACTION_MAX_COMPLETION_TOKENS = env.int(
+    "EXTRACTION_MAX_COMPLETION_TOKENS", default=4096
+)
 SCRIBE_RUN_LEASE_SECONDS = 4 * max(STT_TIMEOUT_SECONDS, EXTRACTION_TIMEOUT_SECONDS) + 60

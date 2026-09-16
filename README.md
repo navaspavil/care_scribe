@@ -12,10 +12,12 @@ tests, and CI. Phase 2 adds account/session credentials, the batch session API,
 whole-file audio attachments, idempotency, and durable processing with recovery.
 Django admin now also manages accounts and can disable or expire API tokens.
 
-Real model adapters are deliberately not implemented yet. A committed session
-currently reaches `failed`, with output error code `pipeline_not_configured`.
-It never produces simulated clinical results in the running application. Tests
-inject synthetic providers to verify successful and partially failed workflows.
+Phase 3 adds OpenAI-compatible transcription and extraction adapters, inline
+form/note schemas, local validation, and one bounded repair attempt. With provider
+credentials configured, committed audio is sent to the STT endpoint and the shared
+transcript is sent to extraction once per form/note (twice if repair is needed).
+Missing or invalid stage configuration produces `pipeline_not_configured`; runtime
+never substitutes simulated clinical results. Tests mock provider transport.
 
 The HTTP application uses WSGI only: Django runserver locally and Gunicorn in
 the production image. Celery executes background jobs independently of the HTTP
@@ -42,11 +44,11 @@ dependency readiness. `make smoke` checks PostgreSQL, Redis, a real Celery worke
 and shared storage by writing synthetic bytes and verifying their digest in the
 worker. It deletes that probe object afterward.
 
-With the default unconfigured pipeline, the smoke command also creates a synthetic
-session, commits it, dispatches its outbox record to a real worker, and checks its
-explicit unavailable-provider result and duplicate-job handling. Synthetic records
-and attachments are removed afterward; no credentials are printed or model APIs
-contacted. Run this command in a local/test environment, not against patient data.
+The infrastructure smoke command does not call model APIs. Its legacy session-job
+probe runs only when the explicitly unconfigured pipeline is selected, not with
+the Phase 3 adapter. Provider processing is covered by mocked HTTP and PostgreSQL
+worker tests; a credentialed end-to-end provider check is still required. Run
+smoke in a local/test environment, not against patient data.
 
 Services use a dedicated `scribe-be` Compose project. Default loopback ports are
 8001 (API), 5434 (PostgreSQL), and 6381 (Redis), avoiding CARE's defaults. Override
@@ -86,11 +88,54 @@ Initial model configuration:
 Use `GROQ_API_KEY` as a shared default. `STT_API_KEY` and `EXTRACTION_API_KEY`
 override it independently when defined. Provider kind, base URL, model, and timeout
 are independently configurable per stage. Never put credentials in browser code,
-source control, task arguments, or logs. Adapters will be implemented later;
-configuration alone does not establish support for arbitrary provider protocols.
-Groq model availability and structured-output support still need integration tests.
-Local disk storage does not mean local inference: Groq will receive audio and
-transcripts once the pipeline is implemented. Use synthetic test recordings.
+source control, task arguments, or logs. Only the `openai_compatible` protocol is
+implemented; changing a model name does not establish endpoint compatibility.
+Local disk storage does not mean local inference: configured providers receive
+audio/transcripts. Use synthetic test recordings and review provider data policies.
+
+Create a local `.env` from the example and enter `GROQ_API_KEY` privately, then
+run `make up` to recreate API/worker/scheduler with the new environment. A plain
+container restart does not reload changed Compose environment values. Never put
+provider keys into the frontend. Use the sibling Scribe Workbench to create,
+upload, commit, and inspect a synthetic recording. Without keys, startup and
+infrastructure checks work but processing fails explicitly.
+
+### Provider And Validation Contract
+
+- STT posts original file bytes to `/audio/transcriptions` using `verbose_json`.
+  `auto` omits the language parameter; explicit hints are forwarded. Nonempty
+  transcription text is required. No conversion, diarization, or duration probe
+  is introduced; unsupported/corrupt media can fail at the provider.
+- Extraction posts to `/chat/completions` with non-streaming JSON Schema strict
+  output by default. Set `EXTRACTION_RESPONSE_FORMAT=json_object` for endpoints
+  supporting JSON mode but not strict schemas. The schema is also in the prompt;
+  local validation remains authoritative. `EXTRACTION_MAX_COMPLETION_TOKENS`
+  defaults to 4096 and must accommodate reasoning plus output on reasoning models.
+- Form fields support nullable strings, numbers, booleans, single-select and
+  multi-select values. Model schemas require every field with null for unknown;
+  local schemas accept omitted fields, matching Medispeak's core contract.
+  Numeric bounds are model description hints and actual local constraints.
+  Extra keys, wrong types/enums/bounds, and malformed embedded JSON are invalid.
+- Notes return `{ "note": string-or-null }`; `template_ref` is account-supplied
+  note-format prompt text, not a saved-template lookup. Context is attached by
+  matching field key. Prompts instruct factual extraction and distinguish unknown
+  from false; they do not guarantee clinical correctness or prevent all injection.
+- A parsed object failing validation gets exactly one repair call. A second
+  invalid object is retained as a partial output with value-free validation errors.
+  Refusals, truncation, malformed/non-object JSON, duplicate keys and nonfinite
+  numbers fail the output. Both initial and repair completions must finish normally.
+- HTTP errors/timeouts are not automatically retried, and redirects are rejected.
+  There is no provider fallback. User recommit and worker crash recovery can make
+  new calls. HTTPX timeouts bound individual network operations, not the absolute
+  wall-clock duration of a slow-drip response; lease ownership still guards writes.
+  Use an upstream wall-clock deadline before production deployment.
+- Provider response bodies and transcript content are not logged by the adapter.
+  The worker records generic stage errors and exception class names. Usage fields
+  remain zero placeholders, not actual token counts, durations, or charges.
+
+Groq model availability, account limits, codec acceptance, and extraction behavior
+still require a live credentialed check. No live provider request was used in the
+automated verification for this phase.
 
 ## Audio Storage
 
@@ -207,7 +252,8 @@ last 30 seconds; failed publication becomes eligible after five seconds. Unclaim
 deliveries remain eligible for redelivery, and expired worker leases can be
 reclaimed. Workers renew ownership between stages; the lease is derived from
 four times the larger configured model timeout plus 60 seconds (540 seconds with
-the defaults). Future provider stages must enforce their bounded call budgets.
+the defaults). Each output makes at most two extraction requests; HTTP timeouts
+are per network operation rather than a hard total deadline.
 Three processing attempts per run are allowed; a subsequent recovery claim
 finishes unfinished outputs with `worker_retry_exhausted` instead of calling a
 provider again. This is separate from future user-requested retry limits.
@@ -218,20 +264,24 @@ jobs are no-ops. A persisted transcript is shared; transcript echoes precede
 sequential form/note processing. Output failures are isolated, and status rolls up
 to completed, partial, or failed. Successful outputs survive recommit.
 
-The generic worker path is verified using test-only synthetic providers. Runtime
-defaults always report `pipeline_not_configured` until real adapters are added.
+The worker and real adapter path are verified using test-only synthetic responses.
+Unconfigured stages report `pipeline_not_configured` without making requests.
 Per-session usage fields are zero-valued placeholders, not measured usage or
 prices. No rate limits, quotas, credit admission, accounting, model fallback,
-JSON Schema result validation/repair, or clinical accuracy claims are implemented.
+or clinical accuracy claims are implemented.
 Internal run recovery is tested; it is not exactly-once external model execution.
 
 ## Verification
 
-The phase includes 26 Django tests on PostgreSQL covering authentication, token
+The suite includes 42 Django tests on PostgreSQL covering authentication, token
 scope/expiry, idempotency, upload bytes/limits/rollback, session status codes,
 duplicate tasks, outbox publication failure, stale leases, transcript reuse,
 output isolation, and atomic finalization. Threaded transaction tests exercise
 concurrent commits, uploads, and idempotency claims using separate DB connections.
+Provider tests additionally cover endpoint/credential separation, multipart bytes,
+schemas, repair limits, refusal/truncation, HTTP errors, sanitized persistence,
+and transcript reuse. Test settings clear real provider keys; transport fixtures
+use only synthetic credentials and responses.
 `make smoke` uses real Redis/Celery processes; unit tests do not contact providers.
 Run `make test-coverage`, `make lint`, and `make checkmigration` for the CI gates.
 
@@ -260,7 +310,7 @@ trusted by default. Admin static assets need collection and reverse-proxy servin
 API and worker instances must access the same durable storage. Multiple hosts
 require shared storage or S3, not unrelated local disks.
 
-Provider calls, production observability/load testing, and full Medispeak API
+Live provider acceptance, production observability/load testing, and full Medispeak API
 compatibility remain later phases. The database outbox enables eventual recovery
 when the broker returns; Redis AOF alone does not guarantee that boundary or
 exactly-once execution. This is not a production-ready Medispeak replacement yet.
