@@ -1,5 +1,6 @@
 import hashlib
 
+from rest_framework import serializers
 from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.parsers import JSONParser, MultiPartParser
 from rest_framework.response import Response
@@ -13,8 +14,11 @@ from scribe.sessions.services import (
     check_expiry,
     commit_session,
     create_session,
+    has_audio,
     idempotent_response,
+    retry_full_recording,
     store_audio,
+    store_part,
 )
 
 
@@ -37,7 +41,7 @@ class SessionAPIView(APIView):
             )
         session = (
             Session.objects.select_related("transcript")
-            .prefetch_related("outputs")
+            .prefetch_related("outputs", "audio_segments")
             .filter(pk=session_id, account_id=principal.account_id)
             .first()
         )
@@ -76,7 +80,7 @@ class SessionCollection(SessionAPIView):
         sessions = (
             Session.objects.filter(account_id=request.user.account_id)
             .select_related("transcript")
-            .prefetch_related("outputs")
+            .prefetch_related("outputs", "audio_segments")
             .order_by("-created_at", "-id")[offset : offset + limit]
         )
         return Response(
@@ -107,16 +111,57 @@ class CommitSession(SessionAPIView):
     def post(self, request, session_id):
         session = self.find_session(session_id)
         check_expiry(session)
-        if not session.audio_files.exists():
+        if not has_audio(session):
             raise SessionError(
                 "No audio uploaded for this session", code="audio_upload_failed"
             )
 
         def commit():
-            return Response(serialize_session(commit_session(session_id)), status=202)
+            return Response(
+                serialize_session(commit_session(session_id, initial_only=True)),
+                status=202,
+            )
 
         fingerprint = hashlib.sha256(f"commit:{session_id}".encode()).hexdigest()
         return idempotent_response(request, fingerprint, commit)
+
+
+class RetrySession(SessionAPIView):
+    def post(self, request, session_id):
+        self.find_session(session_id)
+        if request.data:
+            raise SessionError(
+                "Retry takes no options and always transcribes the full recording"
+            )
+        fingerprint = hashlib.sha256(
+            f"full-recording-retry:{session_id}".encode()
+        ).hexdigest()
+        return idempotent_response(
+            request,
+            fingerprint,
+            lambda: Response(
+                serialize_session(retry_full_recording(session_id)), status=202
+            ),
+        )
+
+
+class SessionHistory(SessionAPIView):
+    def get(self, request, session_id):
+        session = self.find_session(session_id)
+        return Response(
+            {
+                "history": [
+                    {
+                        "retry_run": run.number,
+                        "created_at": run.created_at.isoformat(),
+                        "previous_result": run.previous_result,
+                    }
+                    for run in session.runs.filter(
+                        previous_result__isnull=False
+                    ).order_by("number")
+                ]
+            }
+        )
 
 
 class SessionTokens(SessionAPIView):
@@ -126,4 +171,44 @@ class SessionTokens(SessionAPIView):
         token, expires_at = mint_session_token(session)
         return Response(
             {"token": token, "expires_at": expires_at.isoformat()}, status=201
+        )
+
+
+class PartMetadataSerializer(serializers.Serializer):
+    seq = serializers.IntegerField(min_value=0, max_value=2147483647)
+    final = serializers.BooleanField(default=False)
+
+
+class AudioPartUpload(SessionAPIView):
+    parser_classes = [MultiPartParser]
+    segment = False
+
+    def post(self, request, session_id):
+        session = self.find_session(session_id)
+        metadata = PartMetadataSerializer(data=request.data)
+        metadata.is_valid(raise_exception=True)
+        part = store_part(
+            session.pk,
+            request.FILES.get("segment" if self.segment else "chunk"),
+            metadata.validated_data["seq"],
+            segment=self.segment,
+            final=metadata.validated_data["final"],
+        )
+        return Response({"received": part.seq})
+
+
+class AudioSegmentUpload(AudioPartUpload):
+    segment = True
+
+
+class AudioStatus(SessionAPIView):
+    def get(self, request, session_id):
+        session = self.find_session(session_id)
+        parts = list(session.audio_chunks.values("seq", "final", "byte_size"))
+        return Response(
+            {
+                "received_seqs": [part["seq"] for part in parts],
+                "final_seen": any(part["final"] for part in parts),
+                "bytes": sum(part["byte_size"] for part in parts),
+            }
         )

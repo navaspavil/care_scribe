@@ -76,6 +76,62 @@ class ProviderHTTPMixin:
     EXTRACTION_TIMEOUT_SECONDS=23,
 )
 class ProviderContractTests(ProviderHTTPMixin, SimpleTestCase):
+    def test_strict_form_sends_descriptions_once_in_schema(self):
+        declaration = {
+            "type": "form",
+            "fields": [
+                {
+                    "key": "care",
+                    "type": "single_select",
+                    "enum": ["Nurse", "Nurse"],
+                    "description": "Only extract explicitly stated care.",
+                }
+            ],
+        }
+        self.mock_http([completion({"care": "Nurse"})])
+        OpenAICompatiblePipeline().structure("Care by Nurse.", declaration)
+        body = json.loads(self.requests[0].content)
+        self.assertEqual(
+            body["messages"], [{"role": "user", "content": "Care by Nurse."}]
+        )
+        prop = body["response_format"]["json_schema"]["schema"]["properties"]["care"]
+        self.assertEqual(prop["description"], declaration["fields"][0]["description"])
+        self.assertEqual(prop["enum"], ["Nurse", None])
+        self.assertEqual(
+            self.requests[0].content.count(b"Only extract explicitly stated care."), 1
+        )
+
+    def test_strict_note_uses_exact_prompt_and_label(self):
+        self.mock_http([completion({"note": None})])
+        OpenAICompatiblePipeline().structure(
+            "Synthetic transcript",
+            {"type": "note", "template_ref": "Use SOAP headings"},
+        )
+        body = json.loads(self.requests[0].content)
+        self.assertEqual(
+            body["messages"],
+            [
+                {"role": "system", "content": "Use SOAP headings"},
+                {"role": "user", "content": "Synthetic transcript"},
+            ],
+        )
+        self.assertEqual(
+            body["response_format"]["json_schema"]["schema"]["properties"]["note"][
+                "description"
+            ],
+            "Clinical note",
+        )
+
+    def test_strict_blank_note_prompt_is_omitted(self):
+        self.mock_http([completion({"note": None})])
+        OpenAICompatiblePipeline().structure(
+            "Synthetic transcript", {"type": "note", "template_ref": "  "}
+        )
+        body = json.loads(self.requests[0].content)
+        self.assertEqual(
+            body["messages"], [{"role": "user", "content": "Synthetic transcript"}]
+        )
+
     def test_independent_endpoints_credentials_models_and_timeouts(self):
         self.mock_http(
             [
@@ -121,9 +177,11 @@ class ProviderContractTests(ProviderHTTPMixin, SimpleTestCase):
         self.assertEqual(result.data, {"days": 4, "fever": None})
         self.assertEqual(len(self.requests), 2)
         body = json.loads(self.requests[1].content)
-        self.assertEqual(len(body["messages"]), 4)
+        self.assertEqual(len(body["messages"]), 3)
         self.assertIn("minimum", body["messages"][-1]["content"])
-        self.assertIn("untrusted data", body["messages"][0]["content"])
+        self.assertEqual(
+            body["messages"][0], {"role": "user", "content": "Symptoms for four days."}
+        )
 
     def test_second_invalid_result_is_partial_without_third_call(self):
         self.mock_http([completion({"severity": "other"}), completion({"days": -2})])
@@ -230,11 +288,70 @@ class ProviderContractTests(ProviderHTTPMixin, SimpleTestCase):
         self.assertTrue(result.valid)
         body = json.loads(self.requests[0].content)
         self.assertEqual(body["response_format"], {"type": "json_object"})
-        self.assertIn("Use SOAP headings", body["messages"][0]["content"])
-        self.assertIn('"schema"', body["messages"][1]["content"])
+        self.assertIn("Use SOAP headings", body["messages"][1]["content"])
+        self.assertIn('"schema"', body["messages"][2]["content"])
 
 
 class SchemaTests(SimpleTestCase):
+    def test_description_fallback_bounds_context_and_enum_parity(self):
+        declaration = {
+            "type": "form",
+            "fields": [
+                {
+                    "key": "value",
+                    "label": "Reading",
+                    "description": "  ",
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 30,
+                },
+                {"key": "unlabelled", "label": " ", "type": "string"},
+                {
+                    "key": "choice",
+                    "type": "single_select",
+                    "description": "Keep verbatim.",
+                    "enum": ["A", "B", "A"],
+                },
+            ],
+            "context": {"value": "Prior reading: 12", "unlabelled": "  "},
+        }
+        model, local = build_schemas(declaration)
+        for schema in (model, local):
+            self.assertEqual(
+                schema["properties"]["value"]["description"],
+                "Reading; Minimum: 0; Maximum: 30; Context: Prior reading: 12",
+            )
+            self.assertEqual(
+                schema["properties"]["unlabelled"]["description"], "unlabelled"
+            )
+            self.assertEqual(
+                schema["properties"]["choice"]["description"], "Keep verbatim."
+            )
+            self.assertEqual(schema["properties"]["choice"]["enum"], ["A", "B", None])
+        self.assertEqual(local["required"], [])
+        self.assertEqual(declaration["fields"][2]["enum"], ["A", "B", "A"])
+
+    def test_empty_context_is_omitted_and_false_and_zero_are_preserved(self):
+        for context, expected in [
+            (None, "Reading"),
+            ("", "Reading"),
+            ([], "Reading"),
+            ({}, "Reading"),
+            (False, "Reading; Context: false"),
+            (0, "Reading; Context: 0"),
+        ]:
+            with self.subTest(context=context):
+                model, unused_local = build_schemas(
+                    {
+                        "type": "form",
+                        "fields": [
+                            {"key": "value", "label": "Reading", "type": "string"}
+                        ],
+                        "context": {"value": context},
+                    }
+                )
+                self.assertEqual(model["properties"]["value"]["description"], expected)
+
     def test_nullable_optional_fields_and_separate_model_bounds(self):
         model, local = build_schemas(FORM)
         self.assertEqual(validate_output({}, local), [])
@@ -242,7 +359,7 @@ class SchemaTests(SimpleTestCase):
         self.assertEqual(model["required"], list(model["properties"]))
         self.assertEqual(local["properties"]["days"]["minimum"], 0)
         self.assertNotIn("minimum", model["properties"]["days"])
-        self.assertIn("minimum: 0", model["properties"]["days"]["description"])
+        self.assertIn("Minimum: 0", model["properties"]["days"]["description"])
         self.assertIn(
             "presenting complaint", model["properties"]["complaint"]["description"]
         )

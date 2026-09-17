@@ -79,6 +79,7 @@ class CreateSessionSerializer(serializers.Serializer):
 
 
 def serialize_session(session):
+    segments = list(session.audio_segments.all())
     try:
         stored = session.transcript
         transcript = {
@@ -88,15 +89,33 @@ def serialize_session(session):
         }
     except Transcript.DoesNotExist:
         transcript = None
+        done = [segment for segment in segments if segment.status == "done"]
+        if done and session.transcription_source != "full_recording":
+            transcript = {
+                "text": " ".join(segment.text.strip() for segment in done),
+                "language": next(
+                    (segment.language for segment in done if segment.language), None
+                ),
+                "edited": False,
+            }
     return {
         "id": session.pk,
         "status": session.status,
+        "transcription_source": session.transcription_source,
         "mode": session.mode,
         "modality": session.modality,
         "language": session.language,
         "created_at": session.created_at.isoformat(),
         "expires_at": session.expires_at.isoformat(),
         "transcript": transcript,
+        "segments": [
+            {
+                "seq": segment.seq,
+                "status": segment.status,
+                "error_code": segment.error_code or None,
+            }
+            for segment in segments
+        ],
         "outputs": [
             {
                 "id": output.pk,

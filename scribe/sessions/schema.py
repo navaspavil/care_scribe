@@ -37,7 +37,7 @@ def parse_json(text):
 def build_schemas(declaration):
     fields = declaration.get("fields", [])
     if declaration["type"] == "note":
-        fields = [{"key": "note", "type": "string"}]
+        fields = [{"key": "note", "label": "Clinical note", "type": "string"}]
     elif declaration["type"] != "form" or not fields:
         raise ValueError("Unsupported output declaration")
     properties = {}
@@ -48,13 +48,26 @@ def build_schemas(declaration):
         )
         prop = {"type": [field_type, "null"]}
         description = field.get("description", "")
+        if not description.strip():
+            label = field.get("label", "")
+            description = label if label.strip() else field["key"]
+        parts = [description]
+        if kind == "number":
+            for bound in ("minimum", "maximum"):
+                if bound in field:
+                    parts.append(f"{bound.capitalize()}: {field[bound]}")
         context = declaration.get("context", {}).get(field["key"])
-        if context is not None:
-            description += "\nField context: " + json.dumps(context, ensure_ascii=False)
-        if description:
-            prop["description"] = description
+        if context is not None and context != "" and context != [] and context != {}:
+            if not isinstance(context, str) or context.strip():
+                rendered = (
+                    context
+                    if isinstance(context, str)
+                    else json.dumps(context, ensure_ascii=False)
+                )
+                parts.append(f"Context: {rendered}")
+        prop["description"] = "; ".join(parts)
         if kind == "single_select":
-            prop["enum"] = [*field["enum"], None]
+            prop["enum"] = list(dict.fromkeys([*field["enum"], None]))
         elif kind == "multi_select":
             prop["items"] = {"type": "string", "enum": field["enum"]}
         if kind == "number":
@@ -66,6 +79,7 @@ def build_schemas(declaration):
         "type": "object",
         "properties": properties,
         "additionalProperties": False,
+        "required": [],
     }
     Draft202012Validator.check_schema(validation)
     model = copy.deepcopy(validation)
@@ -73,9 +87,7 @@ def build_schemas(declaration):
     for prop in model["properties"].values():
         for bound in ("minimum", "maximum"):
             if bound in prop:
-                prop["description"] = (
-                    prop.get("description", "") + f"\n{bound}: {prop.pop(bound)}"
-                ).strip()
+                prop.pop(bound)
     return model, validation
 
 

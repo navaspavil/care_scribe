@@ -101,10 +101,14 @@ CELERY_RESULT_EXPIRES = 3600
 CELERY_BROKER_CONNECTION_TIMEOUT = 3
 CELERY_BROKER_TRANSPORT_OPTIONS = {"socket_connect_timeout": 3, "socket_timeout": 3}
 CELERY_BEAT_SCHEDULE = {
+    "relay-audio-segments": {
+        "task": "scribe.sessions.tasks.relay_segments",
+        "schedule": 2.0,
+    },
     "relay-scribe-outbox": {
         "task": "scribe.sessions.tasks.relay_outbox",
         "schedule": 5.0,
-    }
+    },
 }
 SCRIBE_PIPELINE_BACKEND = "scribe.sessions.pipeline.OpenAICompatiblePipeline"
 SCRIBE_RUN_MAX_ATTEMPTS = 3

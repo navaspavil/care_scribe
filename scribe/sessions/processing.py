@@ -10,14 +10,17 @@ from django.db.models import Q
 from django.utils import timezone
 from django.utils.module_loading import import_string
 
+from scribe.sessions.full_recording import RecordingAssemblyError, full_recording
 from scribe.sessions.models import (
+    AudioSegment,
     OutboxEvent,
     Output,
     ProcessingRun,
     Session,
     Transcript,
 )
-from scribe.sessions.pipeline import PipelineNotConfigured
+from scribe.sessions.pipeline import PipelineNotConfigured, TranscriptResult
+from scribe.sessions.streaming import assembled_audio
 
 logger = logging.getLogger(__name__)
 CONTENT_TYPE_EXTENSIONS = {
@@ -128,19 +131,47 @@ def process_run(run_id):
         transcript = Transcript.objects.filter(session_id=run.session_id).first()
         if transcript is None:
             session = Session.objects.get(pk=run.session_id)
-            audio = session.audio_files.first()
-            if audio is None:
-                fail_remaining(run, "audio_missing")
-                return
-            suffix = Path(audio.filename).suffix.lower() or CONTENT_TYPE_EXTENSIONS.get(
-                audio.content_type, ".mp3"
-            )
-            with NamedTemporaryFile(suffix=suffix) as local_audio:
-                with audio.data.open("rb") as source:
-                    for chunk in source.chunks():
-                        local_audio.write(chunk)
-                local_audio.seek(0)
-                result = pipeline.transcribe(local_audio, language=session.language)
+            segments = list(session.audio_segments.all())
+            if segments and session.transcription_source != "full_recording":
+                if any(
+                    segment.status
+                    in {AudioSegment.Status.PENDING, AudioSegment.Status.TRANSCRIBING}
+                    for segment in segments
+                ):
+                    defer_for_segments(run)
+                    return
+                if any(
+                    segment.status != AudioSegment.Status.DONE for segment in segments
+                ):
+                    fail_remaining(run, "segment_transcription_failed")
+                    return
+                result = TranscriptResult(
+                    " ".join(segment.text.strip() for segment in segments),
+                    next(
+                        (segment.language for segment in segments if segment.language),
+                        None,
+                    ),
+                )
+            else:
+                audio = (
+                    full_recording(session, run)
+                    if session.transcription_source == "full_recording"
+                    else assembled_audio(session, run)
+                )
+                if audio is None:
+                    fail_remaining(run, "audio_missing")
+                    return
+                suffix = Path(
+                    getattr(audio, "filename", "full-recording.wav")
+                ).suffix.lower() or CONTENT_TYPE_EXTENSIONS.get(
+                    getattr(audio, "content_type", "audio/wav"), ".mp3"
+                )
+                with NamedTemporaryFile(suffix=suffix) as local_audio:
+                    with audio.data.open("rb") as source:
+                        for chunk in source.chunks():
+                            local_audio.write(chunk)
+                    local_audio.seek(0)
+                    result = pipeline.transcribe(local_audio, language=session.language)
             if not isinstance(result.text, str) or not result.text.strip():
                 raise ValueError("Empty transcription")
             if not save_if_owned(
@@ -195,9 +226,26 @@ def process_run(run_id):
         code = (
             "pipeline_not_configured"
             if isinstance(error, PipelineNotConfigured)
+            else "recording_assembly_failed"
+            if isinstance(error, RecordingAssemblyError)
             else "transcription_failed"
         )
         fail_remaining(run, code)
+
+
+def defer_for_segments(run):
+    def defer(session):
+        ProcessingRun.objects.filter(pk=run.pk, lease_token=run.lease_token).update(
+            status=ProcessingRun.Status.PENDING,
+            attempts=run.attempts - 1,
+            lease_token=None,
+            lease_expires_at=None,
+        )
+        OutboxEvent.objects.filter(run=run).update(
+            available_at=timezone.now() + timedelta(seconds=5)
+        )
+
+    save_if_owned(run, defer)
 
 
 def dispatch_outbox(publish, limit=100):

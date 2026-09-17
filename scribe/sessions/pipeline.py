@@ -142,21 +142,19 @@ class OpenAICompatiblePipeline:
 
     def structure(self, transcript, declaration):
         model_schema, validation_schema = build_schemas(declaration)
-        policy = EXTRACTION_POLICY
-        if declaration["type"] == "note" and declaration.get("template_ref"):
-            policy += (
-                "\nNote format requested by the account: " + declaration["template_ref"]
+        messages = []
+        prompt = (
+            declaration.get("template_ref", "") if declaration["type"] == "note" else ""
+        )
+        if prompt.strip():
+            messages.append({"role": "system", "content": prompt})
+        content = transcript
+        if settings.EXTRACTION_RESPONSE_FORMAT == "json_object":
+            messages.insert(0, {"role": "system", "content": EXTRACTION_POLICY})
+            content = json.dumps(
+                {"transcript": transcript, "schema": model_schema}, ensure_ascii=False
             )
-        messages = [
-            {"role": "system", "content": policy},
-            {
-                "role": "user",
-                "content": json.dumps(
-                    {"transcript": transcript, "schema": model_schema},
-                    ensure_ascii=False,
-                ),
-            },
-        ]
+        messages.append({"role": "user", "content": content})
         data = self.complete(messages, model_schema)
         errors = validate_output(data, validation_schema)
         if errors:

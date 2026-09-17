@@ -19,6 +19,12 @@ transcript is sent to extraction once per form/note (twice if repair is needed).
 Missing or invalid stage configuration produces `pipeline_not_configured`; runtime
 never substitutes simulated clinical results. Tests mock provider transport.
 
+Phase 4 adds replaceable byte chunks, independently transcribed segments, growing
+transcript polling, and source settlement at commit. The sibling frontend now
+supports whole-file, byte-chunk and live-segment recording workflows.
+An explicit full-recording retry now assembles retained PCM WAV segments on demand,
+archives prior results, and regenerates the transcript and every output.
+
 The HTTP application uses WSGI only: Django runserver locally and Gunicorn in
 the production image. Celery executes background jobs independently of the HTTP
 server interface. The planned upload/commit/poll workflow does not require ASGI.
@@ -108,24 +114,38 @@ infrastructure checks work but processing fails explicitly.
   is introduced; unsupported/corrupt media can fail at the provider.
 - Extraction posts to `/chat/completions` with non-streaming JSON Schema strict
   output by default. Set `EXTRACTION_RESPONSE_FORMAT=json_object` for endpoints
-  supporting JSON mode but not strict schemas. The schema is also in the prompt;
-  local validation remains authoritative. `EXTRACTION_MAX_COMPLETION_TOKENS`
+  supporting JSON mode but not strict schemas. In strict mode the schema is sent
+  only through `response_format.json_schema`, not duplicated in the user message.
+  JSON-object compatibility mode still embeds the schema in the prompt because
+  that mode cannot carry it in response_format. Local validation remains
+  authoritative. `EXTRACTION_MAX_COMPLETION_TOKENS`
   defaults to 4096 and must accommodate reasoning plus output on reasoning models.
 - Form fields support nullable strings, numbers, booleans, single-select and
   multi-select values. Model schemas require every field with null for unknown;
   local schemas accept omitted fields, matching Medispeak's core contract.
-  Numeric bounds are model description hints and actual local constraints.
+  Descriptions follow Medispeak's builder: nonblank description, otherwise label
+  (falling back to key), followed by `Minimum: ...`, `Maximum: ...` and nonblank
+  `Context: ...`, joined with `; `. Numeric hints appear in both model and local
+  descriptions; actual bounds are enforced locally. Single-select enum values
+  are deduplicated in order before including null. Original declarations remain
+  stored unchanged. Text context is appended verbatim; structured context values
+  retain JSON rendering rather than Ruby's Hash/Array inspection syntax.
   Extra keys, wrong types/enums/bounds, and malformed embedded JSON are invalid.
 - Notes return `{ "note": string-or-null }`; `template_ref` is account-supplied
-  note-format prompt text, not a saved-template lookup. Context is attached by
-  matching field key. Prompts instruct factual extraction and distinguish unknown
-  from false; they do not guarantee clinical correctness or prevent all injection.
+  note-format prompt text, not a saved-template lookup. The synthetic note field
+  uses `Clinical note` as its description. Strict-mode notes send a nonblank
+  template_ref directly as the system prompt. Strict inline forms have no added
+  system prompt, matching Medispeak: the user message is the transcript itself,
+  and field descriptions supply extraction guidance through the schema. Place
+  clinical extraction rules in those descriptions. JSON-object compatibility
+  mode retains its general extraction policy. Descriptions are model guidance,
+  not enforceable clinical rules; they do not override declared field types.
 - A parsed object failing validation gets exactly one repair call. A second
   invalid object is retained as a partial output with value-free validation errors.
   Refusals, truncation, malformed/non-object JSON, duplicate keys and nonfinite
   numbers fail the output. Both initial and repair completions must finish normally.
 - HTTP errors/timeouts are not automatically retried, and redirects are rejected.
-  There is no provider fallback. User recommit and worker crash recovery can make
+  There is no provider fallback. User retry and worker crash recovery can make
   new calls. HTTPX timeouts bound individual network operations, not the absolute
   wall-clock duration of a slow-drip response; lease ownership still guards writes.
   Use an upstream wall-clock deadline before production deployment.
@@ -165,22 +185,28 @@ sweeper and audited purge lifecycle are not implemented.
 
 The 24-hour upload/commit expiry does not delete audio or prevent account-side
 reads. MIME allowlisting checks the declared type; media decoding and duration
-validation require the provider/media phase. Byte chunks, standalone segments,
-assembled chunk recordings, playback/download, and full retention/deletion
-compatibility remain later work. Do not treat this as complete storage parity yet.
+validation remain future media hardening. Byte chunks and standalone segments are
+stored separately; assembled chunk recordings persist as ordinary audio attachments.
+Playback/download endpoints and full retention/deletion compatibility remain later
+work. Do not treat this as complete storage parity yet.
 
-## Phase 2 API
+## Session API
 
 All paths below are relative to `/api/v2`, without a trailing slash.
 
-| Method | Path                           | Behavior                                      |
-| ------ | ------------------------------ | --------------------------------------------- |
-| POST   | `/scribe_sessions`             | Create a session and output declarations; 201 |
-| GET    | `/scribe_sessions`             | Account-only list, newest first, limit/offset |
-| GET    | `/scribe_sessions/{id}`        | Read progress and outputs; 200/202/206        |
-| POST   | `/scribe_sessions/{id}/audio`  | Multipart field `audio`; store only; 200      |
-| POST   | `/scribe_sessions/{id}/commit` | Atomically create a run and outbox event; 202 |
-| POST   | `/scribe_sessions/{id}/tokens` | Mint a short-lived browser credential; 201    |
+| Method | Path                                   | Behavior                                              |
+| ------ | -------------------------------------- | ----------------------------------------------------- |
+| POST   | `/scribe_sessions`                     | Create a session and output declarations; 201         |
+| GET    | `/scribe_sessions`                     | Account-only list, newest first, limit/offset         |
+| GET    | `/scribe_sessions/{id}`                | Read progress and outputs; 200/202/206                |
+| POST   | `/scribe_sessions/{id}/audio`          | Multipart field `audio`; store only; 200              |
+| POST   | `/scribe_sessions/{id}/audio/chunks`   | Multipart `seq`, `chunk`, optional `final`; 200       |
+| GET    | `/scribe_sessions/{id}/audio/status`   | Chunk sequence/byte/final inventory; 200              |
+| POST   | `/scribe_sessions/{id}/audio/segments` | Multipart `seq`, standalone `segment`; 200            |
+| POST   | `/scribe_sessions/{id}/commit`         | Atomically create a run and outbox event; 202         |
+| POST   | `/scribe_sessions/{id}/retry`          | Explicit full-recording transcription retry; 202      |
+| GET    | `/scribe_sessions/{id}/history`        | Prior results archived by full-recording retries; 200 |
+| POST   | `/scribe_sessions/{id}/tokens`         | Mint a short-lived browser credential; 201            |
 
 Create accepts transcript outputs, inline form fields, and note prompt text. Field
 keys must be unique; select fields need enum options. Saved page references,
@@ -235,9 +261,161 @@ the exact request bytes: whitespace changes cause a conflict with a reused key.
 The replay response is persisted in the same transaction as its application
 writes. Concurrent in-progress requests return 409. Session-token requests ignore
 the header, matching Medispeak. Keys expire after 24 hours; expired sessions cannot
-replay a commit. Recommit of failed/partial sessions creates a new internal run
-and reuses successful outputs and any existing transcript. It is distinct from
-the explicit `/retry` endpoint, which is not implemented yet.
+replay a commit. `/commit` is for initial processing only (created/uploading).
+Finished sessions must use `/retry`, which always runs full-audio STT and
+regenerates every output. Replaying an already accepted commit key still returns
+its original response without creating another run.
+
+## Full-Recording Retry
+
+Live transcription remains segment-based. There is one retry operation:
+
+```http
+POST /api/v2/scribe_sessions/{id}/retry
+```
+
+No request body is required (an empty JSON object is also accepted). Source/scope
+options are rejected: retry always transcribes the complete stored audio, never
+the individual segments. The frontend exposes one Retry button on terminal sessions.
+
+This extension accepts completed, partial, or failed sessions, account or valid
+scoped session tokens, and does not enforce upload expiry because it uploads no
+new audio. It allows at most three admitted full retries per session, including
+failed ones; this is distinct from worker crash attempts.
+Other retry scopes, transcript corrections and general Medispeak `/retry` parity
+are not implemented. Account requests support `Idempotency-Key`; reuse the same
+key after an uncertain response, and use a new key for an intentional new retry.
+Scoped requests follow the existing convention of ignoring that header.
+
+Admission locks the session, stores the previous serialized transcript/results on
+the new ProcessingRun, clears the active transcript and outputs, increments every
+output attempt, and creates the durable outbox record in one transaction. Racing
+retries cannot create two active runs. GET `/history` returns these snapshots as
+`{history: [{retry_run, created_at, previous_result}]}` with session authorization.
+History persists if assembly or STT fails. It is a bounded retry archive, not a
+complete audit log of every worker attempt; there is no automatic restore action.
+
+The session reports `transcription_source: "full_recording"` after admission
+(`"automatic"` otherwise). While awaiting the new STT response, transcript is null:
+old live text is not presented as the new answer. Segment dispatch is disabled for
+this source. Active segment claims block retry; expired claims are invalidated.
+All outputs, including previously successful forms and transcript echoes, are
+regenerated from the new transcript. Every subsequent user retry starts another
+full-audio STT pass. Automatic recovery of the same run can reuse its persisted
+transcript without charging for a redundant STT call.
+
+Source handling:
+
+- With segments, the first full retry reads them in sequence order and joins PCM
+  frames under one WAV header. Original segment files are retained. A private
+  FullRecording record stores the derived WAV plus a source digest; subsequent
+  retries reuse that file. Assembly happens in the worker, not the HTTP request,
+  and result publication is guarded by the run lease. It does not concatenate
+  independent WAV headers or use an unrelated whole-file attachment as a fallback.
+- Supported segments are uncompressed PCM WAV with matching channel count,
+  sample width and sample rate (one/two channels, 8/16/24/32-bit PCM, 8-96 kHz).
+  This includes the frontend's 16 kHz mono 16-bit WAV. No resampling or lossy
+  transcoding is performed on stored segment samples. Mixed formats, compressed
+  segments, invalid/truncated WAV data and output over 25 MiB fail explicitly;
+  non-WAV declared formats are rejected before admission. No FFmpeg is required.
+- This explicit segment-to-recording operation requires sequences starting at
+  zero without gaps. Ordinary live commit/chunk behavior is unchanged. This check
+  cannot detect a missing final segment: clients must still flush and acknowledge
+  their intended recording. There is no mandatory upload manifest.
+- Without segments, retry uses the first stored whole-file attachment or the
+  existing durable byte-chunk assembly path. Those formats go to the provider
+  unchanged, subject to the existing upload and provider constraints.
+
+Retranscription incurs another provider call plus new extraction calls and may
+change clinical details; it is not guaranteed to improve accuracy. Use synthetic
+recordings and compare outputs before clinical use. No automatic full-recording
+pass is added at normal commit. Retaining a derived WAV increases storage; existing
+private storage, retention and orphan-cleanup limitations still apply.
+
+## Live Audio And Chunks
+
+Both part-upload endpoints accept account or scoped session credentials, enforce
+expiry/modality, and return `{"received": 0}` for sequence 0. Parts must be nonempty,
+audio MIME-allowlisted, at most 8 MiB, with a nonnegative integer sequence. Each
+stream has a separate 25 MiB aggregate limit, accounting for replacement rather
+than charging the same sequence twice. Original bytes are not transcoded by the
+backend. Upload/replace is allowed only in created/uploading states and locks the
+session against concurrent commit and aggregate-limit races.
+
+### Byte Chunks
+
+Chunks are consecutive byte slices of one encoded recording. Reposting a sequence
+replaces it, and can update its `final` flag. Inventory returns
+`{"received_seqs": [0, 1], "final_seen": true, "bytes": 1234}`. It reports chunks
+only, not whole files or transcription segments.
+
+At commit, the worker uses the first whole-file attachment if one exists. Otherwise
+it concatenates stored chunks in sequence order into a durable audio attachment
+and transcribes that attachment. It preserves the source chunks and reuses the
+assembled attachment on recovery/retry. Independently encoded WAV/WebM files
+must not be uploaded as byte chunks of one container.
+
+As in the inspected Medispeak contract, a final marker and gap-free sequence are
+not required. The server cannot know which parts the client intended to send.
+Integrators must wait for acknowledgements before committing; this phase does not
+silently add a mandatory manifest or reject otherwise accepted gaps.
+
+### Transcription Segments
+
+Each segment is a complete independently decodable audio file. Its pending row is
+also the durable dispatch record: Celery Beat scans eligible rows every two seconds,
+reserves publication for 30 seconds, and retries failed broker publication after
+five seconds. No provider call runs in an upload request. The existing worker pool
+executes the segment tasks; there is no unbounded thread per upload.
+
+Segment states are pending/transcribing/done/failed. Atomic claims carry UUID
+leases lasting `2 * STT_TIMEOUT_SECONDS + 60` seconds. Duplicate completed jobs
+are no-ops, expired claims can be recovered up to three attempts, and superseded
+workers cannot write results. Provider failures are sanitized. A failed segment
+is not automatically billed through repeated HTTP retries; initial commit settles
+failed segments while retaining successful/in-flight segments. User retry after
+that run finishes uses full audio only and never requeues the segment jobs.
+
+Identical bytes and MIME at an existing sequence are acknowledged without resetting
+work. Different bytes or MIME replace the attachment, clear prior text, invalidate
+the old lease, and queue fresh transcription. This deliberately avoids the upstream
+bug where replacement audio could retain an old completed transcript. It does not
+introduce immutable uploads. Old replaced blobs are removed only after DB commit;
+normal rollback removes the new blob. Crash-orphan cleanup remains future work.
+
+Before commit, GET session joins completed segment texts in sequence order for the
+growing `transcript`; this is provisional and may contain gaps. An additive
+`segments` array lists `{seq, status, error_code}` so clients can see pending/failed
+parts. The final Transcript database row is created only after all stored segments
+are done. In automatic mode, segment text is authoritative even if whole files or
+chunks also exist. Explicit full-recording retry selects the separate source above.
+
+Commit can return 202 while segments are in flight. The run yields back to its
+durable outbox for five seconds instead of sleeping or occupying a worker slot;
+settlement waits do not consume the run's crash-recovery attempt budget. A failed
+segment set fails the run, never silently falling back to whole-file transcription.
+Once settled, ordered text is persisted once and drives the normal isolated outputs.
+Both the scheduler and worker must be running for settlement to progress.
+
+### Frontend Test Workflow
+
+Choose **Live segments**, create a session, then record. A continuous AudioWorklet
+captures mono PCM; `wavefile` encodes each ten-second segment and the final tail as
+16 kHz, 16-bit WAV. These are fixed-duration segments, not VAD utterance detection.
+Silence is not filtered, so provider minimum charges and silence hallucinations are
+still relevant. The server accepts other decodable formats via the segment API.
+
+The frontend uploads sequentially, retains pending parts in memory, polls live text
+every two seconds, and blocks commit until stop flushes the final tail and every
+part is acknowledged. Failed uploads pause recording and allow explicit retry of
+the same sequence/bytes. An interrupted capture is flagged incomplete. Refreshing
+or closing the page loses queued audio; there is no persistent resume manifest.
+After recording stops, polling is bounded to five minutes and manual refresh can
+resume it. Completed output generation still starts only after commit.
+
+**Byte chunks** mode splits a selected/recorded complete file into 4 MiB chunks
+and marks the last one final. It tests resumable sequence uploads/inventory, not
+live transcription; choose Live segments for transcription during recording.
 
 ## Durable Processing
 
@@ -262,7 +440,8 @@ No database lock is held during provider execution. Writes require current lease
 ownership, so a stale worker cannot replace a newer result. Completed duplicate
 jobs are no-ops. A persisted transcript is shared; transcript echoes precede
 sequential form/note processing. Output failures are isolated, and status rolls up
-to completed, partial, or failed. Successful outputs survive recommit.
+to completed, partial, or failed. Successful outputs survive recovery of the same
+run; user retry archives and regenerates all outputs.
 
 The worker and real adapter path are verified using test-only synthetic responses.
 Unconfigured stages report `pipeline_not_configured` without making requests.
@@ -273,7 +452,7 @@ Internal run recovery is tested; it is not exactly-once external model execution
 
 ## Verification
 
-The suite includes 42 Django tests on PostgreSQL covering authentication, token
+The suite includes 74 Django tests on PostgreSQL covering authentication, token
 scope/expiry, idempotency, upload bytes/limits/rollback, session status codes,
 duplicate tasks, outbox publication failure, stale leases, transcript reuse,
 output isolation, and atomic finalization. Threaded transaction tests exercise
@@ -282,6 +461,12 @@ Provider tests additionally cover endpoint/credential separation, multipart byte
 schemas, repair limits, refusal/truncation, HTTP errors, sanitized persistence,
 and transcript reuse. Test settings clear real provider keys; transport fixtures
 use only synthetic credentials and responses.
+Streaming tests cover exact assembly, source precedence, provisional transcript
+ordering, replacement cleanup/rollback, stale leases, segment recovery, broker
+failure, commit settlement, scoped auth, expiry and concurrent uploads/commit.
+Full-retry tests cover exact PCM assembly, derived-file reuse, archive persistence,
+full output regeneration, malformed/mismatched/truncated media, size limits,
+concurrent admission, rollback, expired claims, scopes and idempotency.
 `make smoke` uses real Redis/Celery processes; unit tests do not contact providers.
 Run `make test-coverage`, `make lint`, and `make checkmigration` for the CI gates.
 

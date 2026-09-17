@@ -31,6 +31,7 @@ class Session(models.Model):
     mode = models.CharField(max_length=16, default="consultation")
     modality = models.CharField(max_length=16, default="pending")
     language = models.CharField(max_length=64, null=True, blank=True)
+    transcription_source = models.CharField(max_length=24, default="automatic")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     expires_at = models.DateTimeField(default=session_expiry)
@@ -97,6 +98,84 @@ class Transcript(models.Model):
         return f"Transcript {self.pk}"
 
 
+class AudioPart(models.Model):
+    session = models.ForeignKey(Session, on_delete=models.CASCADE)
+    seq = models.PositiveIntegerField()
+    data = models.FileField(upload_to=blob_key, max_length=255)
+    filename = models.CharField(max_length=255)
+    content_type = models.CharField(max_length=100)
+    byte_size = models.PositiveBigIntegerField()
+    digest = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        abstract = True
+        ordering = ["seq"]
+
+
+class AudioChunk(AudioPart):
+    session = models.ForeignKey(
+        Session, related_name="audio_chunks", on_delete=models.CASCADE
+    )
+    final = models.BooleanField(default=False)
+
+    class Meta(AudioPart.Meta):
+        abstract = False
+        constraints = [
+            models.UniqueConstraint(
+                fields=["session", "seq"], name="unique_audio_chunk_seq"
+            )
+        ]
+
+    def __str__(self):
+        return f"Audio chunk {self.pk}"
+
+
+class AudioSegment(AudioPart):
+    class Status(models.TextChoices):
+        PENDING = "pending"
+        TRANSCRIBING = "transcribing"
+        DONE = "done"
+        FAILED = "failed"
+
+    session = models.ForeignKey(
+        Session, related_name="audio_segments", on_delete=models.CASCADE
+    )
+    status = models.CharField(max_length=16, choices=Status, default=Status.PENDING)
+    text = models.TextField(blank=True)
+    language = models.CharField(max_length=64, null=True)
+    error_code = models.CharField(max_length=64, blank=True)
+    attempts = models.PositiveIntegerField(default=0)
+    lease_token = models.UUIDField(null=True)
+    lease_expires_at = models.DateTimeField(null=True)
+    available_at = models.DateTimeField(default=timezone.now, db_index=True)
+    deliveries = models.PositiveIntegerField(default=0)
+
+    class Meta(AudioPart.Meta):
+        abstract = False
+        constraints = [
+            models.UniqueConstraint(
+                fields=["session", "seq"], name="unique_audio_segment_seq"
+            )
+        ]
+
+    def __str__(self):
+        return f"Audio segment {self.pk}"
+
+
+class FullRecording(models.Model):
+    session = models.OneToOneField(
+        Session, related_name="full_recording", on_delete=models.CASCADE
+    )
+    data = models.FileField(upload_to=blob_key, max_length=255)
+    byte_size = models.PositiveBigIntegerField()
+    source_digest = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"Full recording {self.pk}"
+
+
 class ProcessingRun(models.Model):
     class Status(models.TextChoices):
         PENDING = "pending"
@@ -105,6 +184,7 @@ class ProcessingRun(models.Model):
 
     session = models.ForeignKey(Session, related_name="runs", on_delete=models.CASCADE)
     number = models.PositiveIntegerField()
+    previous_result = models.JSONField(null=True)
     status = models.CharField(max_length=16, choices=Status, default=Status.PENDING)
     lease_token = models.UUIDField(null=True)
     lease_expires_at = models.DateTimeField(null=True)
