@@ -11,7 +11,10 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from scribe.accounts.models import Account
-from scribe.sessions.models import CareSession, Session
+from scribe.sessions.models import CareSession, Session, Transcript
+from scribe.sessions.pipeline import OutputResult
+from scribe.sessions.processing import process_run
+from scribe.sessions.services import store_part
 
 ROOT = "/api/v1/scribe/sessions"
 
@@ -46,7 +49,9 @@ class CareBridgeTests(TestCase):
         ):
             for method in ("get", "post"):
                 with self.subTest(path=path, method=method):
-                    self.assertEqual(getattr(APIClient(), method)(path).status_code, 404)
+                    self.assertEqual(
+                        getattr(APIClient(), method)(path).status_code, 404
+                    )
 
     def test_legacy_names_and_v2_are_not_exposed(self):
         for path in (
@@ -172,6 +177,224 @@ class AuthenticatedCareBridgeTests(TestCase):
             result.data["outputs"][0]["errors"], ["Output processing failed"]
         )
 
+    def finished_session(self):
+        created = self.create(fields=[{"key": "symptom", "type": "string"}]).data
+        session = Session.objects.get(pk=created["medispeak_session_id"])
+        Transcript.objects.create(session=session, text="Original text", language="en")
+        session.outputs.update(status="success", result={"old": "result"})
+        session.status = "completed"
+        session.save()
+        browser = APIClient()
+        browser.credentials(HTTP_AUTHORIZATION=f"Bearer {created['token']}")
+        root = f"/api/v1/scribe_sessions/{session.pk}"
+        return session, browser, root
+
+    def test_edited_transcript_retry_only_extracts_from_corrected_text(self):
+        session, browser, root = self.finished_session()
+        response = browser.post(
+            f"{root}/retry",
+            {"scope": "structuring", "transcript": "Corrected synthetic symptom"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 202, response.data)
+        self.assertEqual(
+            response.data["transcript"]["text"], "Corrected synthetic symptom"
+        )
+        run = session.runs.get()
+        self.assertEqual(run.previous_result["transcript"]["text"], "Original text")
+        with (
+            patch("scribe.sessions.pipeline.LiteLLMPipeline.transcribe") as transcribe,
+            patch(
+                "scribe.sessions.pipeline.LiteLLMPipeline.structure",
+                return_value=OutputResult({"symptom": "corrected"}),
+            ) as structure,
+        ):
+            process_run(run.pk)
+        transcribe.assert_not_called()
+        structure.assert_called_once_with(
+            "Corrected synthetic symptom",
+            session.outputs.get(output_type="form").declaration,
+        )
+        session.refresh_from_db()
+        self.assertEqual(session.status, "completed")
+        self.assertTrue(session.transcript.edited)
+        self.assertEqual(session.transcript.language, "en")
+        self.assertEqual(
+            session.outputs.get(output_type="transcript").result["text"],
+            "Corrected synthetic symptom",
+        )
+        self.assertEqual(
+            browser.get(root).data["outputs"][1]["result"], {"symptom": "corrected"}
+        )
+
+    def test_invalid_retry_bodies_preserve_previous_results(self):
+        session, browser, root = self.finished_session()
+        bodies = [
+            {"scope": "unknown"},
+            {"scope": "transcription", "transcript": "Correction"},
+            {"scope": "structuring", "unexpected": True},
+            ["structuring"],
+        ] + [
+            {"scope": "structuring", "transcript": value}
+            for value in (None, "", " \n\t", 42, True, {}, [], "x" * 100_001)
+        ]
+        for index, body in enumerate(bodies):
+            with self.subTest(index=index):
+                response = browser.post(f"{root}/retry", body, format="json")
+                self.assertEqual(response.status_code, 422, response.data)
+        session.refresh_from_db()
+        self.assertEqual(session.status, "completed")
+        self.assertEqual(session.transcript.text, "Original text")
+        self.assertFalse(session.transcript.edited)
+        self.assertFalse(session.runs.exists())
+        self.assertEqual(
+            list(session.outputs.values_list("attempt", flat=True)), [0, 0]
+        )
+
+    def test_edit_requires_existing_transcript_and_finished_session(self):
+        session, browser, root = self.finished_session()
+        body = {"scope": "structuring", "transcript": "Correction"}
+        for status in ("created", "uploading", "processing"):
+            session.status = status
+            session.save()
+            self.assertEqual(
+                browser.post(f"{root}/retry", body, format="json").status_code, 409
+            )
+        session.status = "failed"
+        session.save()
+        Transcript.objects.filter(session=session).delete()
+        self.assertEqual(
+            browser.post(f"{root}/retry", body, format="json").status_code, 422
+        )
+        self.assertFalse(session.runs.exists())
+        self.assertFalse(Transcript.objects.filter(session=session).exists())
+
+    def test_structuring_without_edit_keeps_successful_transcript_output(self):
+        session, browser, root = self.finished_session()
+        echo = {"text": "Original text", "language": "en"}
+        session.outputs.filter(output_type="transcript").update(result=echo, attempt=3)
+        response = browser.post(
+            f"{root}/retry", {"scope": "structuring"}, format="json"
+        )
+        self.assertEqual(response.status_code, 202, response.data)
+        with (
+            patch("scribe.sessions.pipeline.LiteLLMPipeline.transcribe") as transcribe,
+            patch(
+                "scribe.sessions.pipeline.LiteLLMPipeline.structure",
+                return_value=OutputResult({"symptom": "synthetic"}),
+            ) as structure,
+        ):
+            process_run(session.runs.get().pk)
+        transcribe.assert_not_called()
+        self.assertEqual(structure.call_args.args[0], "Original text")
+        output = session.outputs.get(output_type="transcript")
+        self.assertEqual(output.result, echo)
+        self.assertEqual(output.status, "success")
+        self.assertEqual(output.attempt, 3)
+        self.assertFalse(Transcript.objects.get(session=session).edited)
+        self.assertEqual(session.outputs.get(output_type="form").attempt, 1)
+        self.assertEqual(
+            browser.post(
+                f"{root}/retry",
+                {"scope": "structuring", "transcript": "Correction"},
+                format="json",
+            ).status_code,
+            429,
+        )
+
+    def test_structuring_retry_limit_and_maximum_text_length(self):
+        session, browser, root = self.finished_session()
+        body = {"scope": "structuring", "transcript": "x" * 100_000}
+        with patch(
+            "scribe.sessions.pipeline.LiteLLMPipeline.structure",
+            return_value=OutputResult({"symptom": "synthetic"}),
+        ):
+            for attempt in range(1, 4):
+                response = browser.post(f"{root}/retry", body, format="json")
+                self.assertEqual(response.status_code, 202, response.data)
+                process_run(session.runs.latest("number").pk)
+                self.assertEqual(
+                    session.outputs.get(output_type="form").attempt, attempt
+                )
+        response = browser.post(f"{root}/retry", body, format="json")
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(response.data["error"]["code"], "retry_limit_exceeded")
+        self.assertEqual(session.runs.count(), 3)
+
+    def test_structuring_enqueue_failure_rolls_back_correction(self):
+        session, browser, root = self.finished_session()
+        with patch(
+            "scribe.sessions.services.OutboxEvent.objects.create",
+            side_effect=RuntimeError,
+        ):
+            response = browser.post(
+                f"{root}/retry",
+                {"scope": "structuring", "transcript": "Correction"},
+                format="json",
+            )
+        self.assertEqual(response.status_code, 500)
+        session.refresh_from_db()
+        self.assertEqual(session.status, "completed")
+        self.assertEqual(session.transcript.text, "Original text")
+        self.assertFalse(session.transcript.edited)
+        self.assertFalse(session.runs.exists())
+        for output in session.outputs.all():
+            self.assertEqual(output.attempt, 0)
+            self.assertEqual(output.result, {"old": "result"})
+            self.assertEqual(output.status, "success")
+
+    def test_edit_preserves_original_audio_and_full_recording_retry_source(self):
+        session, browser, root = self.finished_session()
+        with TemporaryDirectory() as directory, override_settings(MEDIA_ROOT=directory):
+            session.status = "uploading"
+            session.save()
+            segment = store_part(
+                session.pk,
+                SimpleUploadedFile("0.wav", b"original bytes", "audio/wav"),
+                0,
+                segment=True,
+            )
+            session.audio_segments.update(
+                status="done", text="Original text", attempts=1
+            )
+            session.status = "completed"
+            session.transcription_source = "full_recording"
+            session.save()
+            response = browser.post(
+                f"{root}/retry",
+                {"scope": "structuring", "transcript": "Correction"},
+                format="json",
+            )
+            self.assertEqual(response.status_code, 202)
+            with (
+                patch(
+                    "scribe.sessions.pipeline.LiteLLMPipeline.transcribe"
+                ) as transcribe,
+                patch("scribe.sessions.processing.full_recording") as assemble,
+                patch(
+                    "scribe.sessions.pipeline.LiteLLMPipeline.structure",
+                    return_value=OutputResult({"symptom": "synthetic"}),
+                ),
+            ):
+                process_run(session.runs.get().pk)
+            transcribe.assert_not_called()
+            assemble.assert_not_called()
+            segment.refresh_from_db()
+            self.assertEqual(segment.status, "done")
+            self.assertEqual(segment.attempts, 1)
+            self.assertEqual(segment.text, "Original text")
+            with segment.data.open("rb") as source:
+                self.assertEqual(source.read(), b"original bytes")
+            session.refresh_from_db()
+            self.assertEqual(session.transcription_source, "full_recording")
+            session.outputs.filter(output_type="form").update(attempt=3)
+            self.assertEqual(
+                browser.post(
+                    f"{root}/retry", {"scope": "transcription"}, format="json"
+                ).status_code,
+                429,
+            )
+
     def test_legacy_transcription_retry_reprocesses_full_audio(self):
         created = self.create().data
         browser = APIClient()
@@ -197,7 +420,7 @@ class AuthenticatedCareBridgeTests(TestCase):
             self.assertEqual(
                 browser.post(
                     f"{root}/retry",
-                    {"scope": "structuring", "transcript": "edited"},
+                    {"scope": "transcription", "transcript": "edited"},
                     format="json",
                 ).status_code,
                 422,

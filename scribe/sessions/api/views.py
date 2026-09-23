@@ -12,6 +12,7 @@ from scribe.sessions.services import (
     commit_session,
     has_audio,
     retry_full_recording,
+    retry_structuring,
     store_part,
 )
 
@@ -69,15 +70,31 @@ class CommitSession(SessionAPIView):
 class RetrySession(SessionAPIView):
     def post(self, request, session_id):
         self.find_session(session_id)
+        if not isinstance(request.data, dict) or set(request.data) - {
+            "scope",
+            "transcript",
+        }:
+            raise SessionError("Retry accepts only scope and transcript")
         if request.data:
             care_session = CareSession.objects.filter(session_id=session_id).exists()
-            if not care_session or request.data != {"scope": "transcription"}:
+            if not care_session:
+                raise SessionError("Scoped retry requires a CARE session")
+        scope = request.data.get("scope", "transcription")
+        if scope == "structuring":
+            if "transcript" in request.data and request.data["transcript"] is None:
+                raise SessionError("transcript must be a nonblank string")
+            session = retry_structuring(
+                session_id, transcript=request.data.get("transcript")
+            )
+        elif scope == "transcription":
+            if "transcript" in request.data:
                 raise SessionError(
-                    "Retry always transcribes the full recording. Use transcription retry; edited-transcript retry is not supported."
+                    "transcript cannot be supplied with scope=transcription"
                 )
-        return Response(
-            serialize_session(retry_full_recording(session_id)), status=202
-        )
+            session = retry_full_recording(session_id)
+        else:
+            raise SessionError("scope must be structuring or transcription")
+        return Response(serialize_session(session), status=202)
 
 
 class PartMetadataSerializer(serializers.Serializer):

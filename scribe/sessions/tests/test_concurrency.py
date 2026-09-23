@@ -9,11 +9,12 @@ from django.test import TransactionTestCase, override_settings
 
 from scribe.accounts.models import Account, ApiToken
 from scribe.sessions.api.errors import SessionError
-from scribe.sessions.models import OutboxEvent, ProcessingRun
+from scribe.sessions.models import OutboxEvent, ProcessingRun, Transcript
 from scribe.sessions.services import (
     commit_session,
     create_session,
     retry_full_recording,
+    retry_structuring,
     store_audio,
     store_part,
 )
@@ -84,6 +85,36 @@ class ConcurrencyTests(TransactionTestCase):
             self.session.runs.filter(previous_result__isnull=False).count(), 1
         )
         self.assertEqual(self.session.outputs.get().attempt, 1)
+
+    def test_concurrent_transcript_edits_archive_and_queue_once(self):
+        Transcript.objects.create(session=self.session, text="Original", language="en")
+        self.session.status = "completed"
+        self.session.save()
+        barrier = Barrier(2)
+
+        def retry(text):
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                try:
+                    retry_structuring(self.session.pk, transcript=text)
+                    return 202
+                except SessionError as error:
+                    return error.status_code
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(retry, ["First correction", "Second correction"]))
+        self.assertEqual(sorted(results), [202, 409])
+        run = self.session.runs.get()
+        self.assertEqual(run.previous_result["transcript"]["text"], "Original")
+        self.assertEqual(OutboxEvent.objects.filter(run=run).count(), 1)
+        self.assertEqual(self.session.outputs.get().attempt, 1)
+        self.assertIn(
+            Transcript.objects.get(session=self.session).text,
+            ["First correction", "Second correction"],
+        )
 
     def test_concurrent_uploads_enforce_combined_limit(self):
         barrier = Barrier(2)

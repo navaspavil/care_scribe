@@ -150,7 +150,7 @@ def retry_full_recording(session_id):
         raise SessionError("Finish the current run before retrying", status=409)
     if not has_audio(session):
         raise SessionError("No stored audio is available", code="audio_upload_failed")
-    if session.runs.filter(previous_result__isnull=False).count() >= 3:
+    if session.outputs.filter(attempt__gte=3).exists():
         raise SessionError(
             "Full-recording retry limit reached",
             code="retry_limit_exceeded",
@@ -196,6 +196,46 @@ def retry_full_recording(session_id):
         status=Output.Status.PENDING, result=None, errors=[], attempt=F("attempt") + 1
     )
     Transcript.objects.filter(session=session).delete()
+    OutboxEvent.objects.create(run=run)
+    return Session.objects.get(pk=session.pk)
+
+
+@transaction.atomic
+def retry_structuring(session_id, *, transcript=None):
+    from scribe.sessions.api.serializers import serialize_session
+
+    session = Session.objects.select_for_update().get(pk=session_id)
+    if session.status not in {"completed", "partial", "failed"}:
+        raise SessionError("Finish the current run before retrying", status=409)
+    stored = Transcript.objects.filter(session=session).first()
+    if transcript is not None:
+        if not isinstance(transcript, str) or not transcript.strip():
+            raise SessionError("transcript must be a nonblank string")
+        if len(transcript) > 100_000:
+            raise SessionError("transcript exceeds the 100000-character limit")
+        if stored is None:
+            raise SessionError("This session has no transcript to correct")
+    outputs = session.outputs.all()
+    if transcript is None:
+        outputs = outputs.exclude(output_type="transcript")
+    if outputs.filter(attempt__gte=3).exists():
+        raise SessionError(
+            "Structuring retry limit reached", code="retry_limit_exceeded", status=429
+        )
+    snapshot = serialize_session(session)
+    number = (session.runs.aggregate(number=Max("number"))["number"] or 0) + 1
+    run = ProcessingRun.objects.create(
+        session=session, number=number, previous_result=snapshot
+    )
+    if transcript is not None:
+        stored.text = transcript
+        stored.edited = True
+        stored.save(update_fields=["text", "edited"])
+    outputs.update(
+        status=Output.Status.PENDING, result=None, errors=[], attempt=F("attempt") + 1
+    )
+    session.status = Session.Status.PROCESSING
+    session.save(update_fields=["status", "updated_at"])
     OutboxEvent.objects.create(run=run)
     return Session.objects.get(pk=session.pk)
 

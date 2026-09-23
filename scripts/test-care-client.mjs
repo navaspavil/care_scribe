@@ -114,6 +114,54 @@ test("segment upload refreshes expired scoped tokens through Scribe", async () =
     assert.equal(handle.token, "mss_new");
 });
 
+test("edited transcript extraction uses the existing retry and polling contract", async () => {
+    const handle = {
+        sessionId: "binding",
+        medispeakSessionId: "42",
+        token: "mss_scoped",
+    };
+    const transcript = "Corrected synthetic symptom";
+    globalThis.fetch = async (url, init) => {
+        assert.equal(
+            new Headers(init.headers).get("Authorization"),
+            "Bearer mss_scoped",
+        );
+        if (url.endsWith("/retry")) {
+            assert.equal(
+                url,
+                "https://scribe.example/api/v1/scribe_sessions/42/retry",
+            );
+            assert.equal(init.method, "POST");
+            assert.deepEqual(JSON.parse(init.body), {
+                scope: "structuring",
+                transcript,
+            });
+            return json(
+                {
+                    status: "processing",
+                    transcript: { text: transcript, edited: true },
+                },
+                202,
+            );
+        }
+        assert.equal(url, "https://scribe.example/api/v1/scribe_sessions/42");
+        return json({
+            status: "completed",
+            transcript: { text: transcript, language: "en", edited: true },
+            outputs: [
+                { type: "form", result: { symptom: "corrected" }, errors: [] },
+            ],
+        });
+    };
+    await api.retryMedispeakSession(handle, {
+        scope: "structuring",
+        transcript,
+    });
+    const result = await api.pollMedispeakResult(handle, { maxAttempts: 1 });
+    assert.equal(result.transcript, transcript);
+    assert.deepEqual(result.structuredData, { symptom: "corrected" });
+});
+
 test("commit, full transcription retry, and result polling retain the client contract", async () => {
     const handle = {
         sessionId: "binding",
