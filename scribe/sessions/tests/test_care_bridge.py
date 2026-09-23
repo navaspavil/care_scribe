@@ -23,23 +23,30 @@ class CareBridgeTests(TestCase):
             "/api/v1/scribe/sessions": "post",
             "/api/v1/scribe/sessions/00000000-0000-0000-0000-000000000001/token": "post",
             "/api/v1/scribe_sessions/1": "get",
-            "/api/v1/scribe_sessions/1/audio": "post",
-            "/api/v1/scribe_sessions/1/audio/chunks": "post",
             "/api/v1/scribe_sessions/1/audio/segments": "post",
-            "/api/v1/scribe_sessions/1/audio/status": "get",
             "/api/v1/scribe_sessions/1/commit": "post",
             "/api/v1/scribe_sessions/1/retry": "post",
-            "/api/v1/scribe_sessions/1/history": "get",
-            "/api/v1/scribe_sessions/1/tokens": "post",
         }
         for path, method in routes.items():
             with self.subTest(path=path):
                 self.assertTrue(
                     callable(getattr(resolve(path).func.view_class, method))
                 )
-        collection = resolve("/api/v1/scribe_sessions").func.view_class
-        self.assertTrue(callable(collection.get))
-        self.assertTrue(callable(collection.post))
+
+    def test_workbench_routes_are_not_exposed(self):
+        for path in (
+            "/admin/",
+            "/admin/login/",
+            "/api/v1/scribe_sessions",
+            "/api/v1/scribe_sessions/1/audio",
+            "/api/v1/scribe_sessions/1/audio/chunks",
+            "/api/v1/scribe_sessions/1/audio/status",
+            "/api/v1/scribe_sessions/1/history",
+            "/api/v1/scribe_sessions/1/tokens",
+        ):
+            for method in ("get", "post"):
+                with self.subTest(path=path, method=method):
+                    self.assertEqual(getattr(APIClient(), method)(path).status_code, 404)
 
     def test_legacy_names_and_v2_are_not_exposed(self):
         for path in (
@@ -141,7 +148,7 @@ class AuthenticatedCareBridgeTests(TestCase):
         self.assertEqual(
             browser.get(f"/api/v1/scribe_sessions/{session.pk}").status_code, 202
         )
-        self.assertEqual(browser.get("/api/v1/scribe_sessions").status_code, 401)
+        self.assertEqual(browser.get("/api/v1/scribe_sessions").status_code, 404)
         self.assertEqual(browser.post(ROOT, {}, format="json").status_code, 401)
         refreshed = self.client.post(f"{ROOT}/{response.data['session_id']}/token")
         self.assertEqual(refreshed.status_code, 200, refreshed.data)

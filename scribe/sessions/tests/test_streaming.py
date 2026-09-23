@@ -7,11 +7,13 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from scribe.accounts.authentication import mint_session_token
 from scribe.accounts.models import Account, ApiToken
+from scribe.sessions.api.errors import SessionError
 from scribe.sessions.models import AudioChunk, AudioSegment, Session
 from scribe.sessions.pipeline import OutputResult, TranscriptResult
 from scribe.sessions.processing import process_run
-from scribe.sessions.services import store_audio
+from scribe.sessions.services import create_session, store_audio, store_part
 from scribe.sessions.streaming import (
     claim_segment,
     dispatch_segments,
@@ -44,13 +46,13 @@ class StreamingAPITests(TestCase):
         override.enable()
         self.addCleanup(override.disable)
         account = Account.objects.create(name="Synthetic stream clinic")
-        unused_token, secret = ApiToken.issue(account)
+        token, unused_secret = ApiToken.issue(account)
+        self.session = create_session(
+            token, {"mode": "consultation", "outputs": [{"type": "transcript"}]}
+        )
+        secret, unused_expiry = mint_session_token(self.session)
         self.client = APIClient()
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {secret}")
-        response = self.client.post(
-            ROOT, {"outputs": [{"type": "transcript"}]}, format="json"
-        )
-        self.session = Session.objects.get(pk=response.data["id"])
         self.url = f"{ROOT}/{self.session.pk}"
 
     def upload(self, kind, seq, data=b"synthetic bytes", **extra):
@@ -65,18 +67,25 @@ class StreamingAPITests(TestCase):
             format="multipart",
         )
 
-    def test_chunks_replace_and_inventory_does_not_require_continuity(self):
-        self.assertEqual(
-            self.upload("chunks", 2, b"last", final="true").status_code, 200
+    def store_chunk(self, seq, data, **extra):
+        return store_part(
+            self.session.pk,
+            SimpleUploadedFile("audio.wav", data, "audio/wav"),
+            seq,
+            **extra,
         )
-        self.assertEqual(self.upload("chunks", 0, b"first").data, {"received": 0})
-        self.assertEqual(self.upload("chunks", 0, b"replacement").status_code, 200)
-        self.assertEqual(
-            self.client.get(f"{self.url}/audio/status").data,
-            {"received_seqs": [0, 2], "final_seen": True, "bytes": 15},
-        )
+
+    def test_stored_chunks_replace_without_continuity(self):
+        self.store_chunk(2, b"last", final=True)
+        self.assertEqual(self.store_chunk(0, b"first").seq, 0)
+        self.store_chunk(0, b"replacement")
+        parts = list(self.session.audio_chunks.all())
+        self.assertEqual([part.seq for part in parts], [0, 2])
+        self.assertTrue(parts[1].final)
+        self.assertEqual(sum(part.byte_size for part in parts), 15)
         self.assertEqual(self.client.post(f"{self.url}/commit").status_code, 202)
-        self.assertEqual(self.upload("chunks", 1).status_code, 409)
+        with self.assertRaises(SessionError):
+            self.store_chunk(1, b"late")
 
     def test_segments_are_a_valid_commit_source(self):
         self.assertEqual(self.upload("segments", 0).data, {"received": 0})
@@ -116,7 +125,7 @@ class StreamingAPITests(TestCase):
         store_audio(
             self.session.pk, SimpleUploadedFile("whole.wav", b"fallback", "audio/wav")
         )
-        self.upload("chunks", 0, b"chunk fallback")
+        self.store_chunk(0, b"chunk fallback")
         self.upload("segments", 0, b"fail")
         segment = self.session.audio_segments.get()
         process_segment(segment.pk)
@@ -145,8 +154,8 @@ class StreamingAPITests(TestCase):
         self.assertEqual(self.session.transcription_source, "full_recording")
 
     def test_chunk_assembly_is_durable_ordered_and_reused(self):
-        self.upload("chunks", 2, b"last")
-        self.upload("chunks", 0, b"first ")
+        self.store_chunk(2, b"last")
+        self.store_chunk(0, b"first ")
         self.client.post(f"{self.url}/commit")
         run = self.session.runs.get()
         with patch.object(StreamingPipeline, "transcribe", side_effect=ValueError):
@@ -166,7 +175,7 @@ class StreamingAPITests(TestCase):
         store_audio(
             self.session.pk, SimpleUploadedFile("whole.wav", b"whole", "audio/wav")
         )
-        self.upload("chunks", 0, b"chunks")
+        self.store_chunk(0, b"chunks")
         self.client.post(f"{self.url}/commit")
         process_run(self.session.runs.get().pk)
         self.session.refresh_from_db()
@@ -225,29 +234,33 @@ class StreamingAPITests(TestCase):
         self.assertEqual(dispatch_segments(publisher), 0)
 
     def test_part_limits_validation_and_independent_budgets(self):
-        for kind in ("chunks", "segments"):
-            for seq in (-1, "no", "1.5", 2147483648):
-                self.assertEqual(self.upload(kind, seq).status_code, 422)
-            self.assertEqual(self.upload(kind, 0, b"").status_code, 422)
-            with patch("scribe.sessions.services.MAX_PART_BYTES", 2):
-                self.assertEqual(self.upload(kind, 0, b"123").status_code, 422)
+        for seq in (-1, "no", "1.5", 2147483648):
+            self.assertEqual(self.upload("segments", seq).status_code, 422)
+        self.assertEqual(self.upload("segments", 0, b"").status_code, 422)
+        with patch("scribe.sessions.services.MAX_PART_BYTES", 2):
+            self.assertEqual(self.upload("segments", 0, b"123").status_code, 422)
+            with self.assertRaises(SessionError):
+                self.store_chunk(0, b"123")
         with patch("scribe.sessions.services.MAX_AUDIO_BYTES", 4):
-            self.assertEqual(self.upload("chunks", 0, b"1234").status_code, 200)
+            self.store_chunk(0, b"1234")
             self.assertEqual(self.upload("segments", 0, b"1234").status_code, 200)
-            for kind in ("chunks", "segments"):
-                self.assertEqual(self.upload(kind, 1, b"1").status_code, 422)
-                self.assertEqual(self.upload(kind, 0, b"1").status_code, 200)
-                self.assertEqual(self.upload(kind, 1, b"123").status_code, 200)
+            self.assertEqual(self.upload("segments", 1, b"1").status_code, 422)
+            self.assertEqual(self.upload("segments", 0, b"1").status_code, 200)
+            self.assertEqual(self.upload("segments", 1, b"123").status_code, 200)
+            with self.assertRaises(SessionError):
+                self.store_chunk(1, b"1")
+            self.store_chunk(0, b"1")
+            self.store_chunk(1, b"123")
         self.assertEqual(
-            self.upload("chunks", 3, b"1", final="nonsense").status_code, 422
+            self.upload("segments", 3, b"1", final="nonsense").status_code, 422
         )
 
     def test_part_auth_expiry_and_state(self):
         browser = APIClient()
-        self.assertEqual(browser.get(f"{self.url}/audio/status").status_code, 401)
-        response = self.client.post(f"{self.url}/tokens")
-        browser.credentials(HTTP_AUTHORIZATION=f"Bearer {response.data['token']}")
-        self.assertEqual(browser.get(f"{self.url}/audio/status").status_code, 200)
+        self.assertEqual(browser.get(self.url).status_code, 401)
+        secret, unused_expiry = mint_session_token(self.session)
+        browser.credentials(HTTP_AUTHORIZATION=f"Bearer {secret}")
+        self.assertEqual(browser.get(self.url).status_code, 202)
         self.assertEqual(
             browser.post(
                 f"{self.url}/audio/segments",
@@ -262,9 +275,11 @@ class StreamingAPITests(TestCase):
             200,
         )
         foreign = Account.objects.create(name="Other account")
-        unused_token, secret = ApiToken.issue(foreign)
+        secret, unused_expiry = mint_session_token(
+            Session.objects.create(account=foreign)
+        )
         browser.credentials(HTTP_AUTHORIZATION=f"Bearer {secret}")
-        self.assertEqual(browser.get(f"{self.url}/audio/status").status_code, 404)
+        self.assertEqual(browser.get(self.url).status_code, 404)
         self.assertEqual(browser.post(f"{self.url}/audio/segments").status_code, 404)
         Session.objects.filter(pk=self.session.pk).update(modality="document")
         self.assertEqual(self.upload("segments", 0).status_code, 409)
@@ -274,14 +289,12 @@ class StreamingAPITests(TestCase):
         self.assertEqual(self.upload("segments", 0).status_code, 410)
 
     def test_replacement_rollback_preserves_original_blob(self):
-        self.upload("chunks", 0, b"original")
+        self.store_chunk(0, b"original")
         part = self.session.audio_chunks.get()
         with (
             patch.object(AudioChunk, "save", side_effect=RuntimeError),
             self.assertRaises(RuntimeError),
         ):
-            from scribe.sessions.services import store_part
-
             store_part(
                 self.session.pk, SimpleUploadedFile("audio.wav", b"new", "audio/wav"), 0
             )
@@ -291,10 +304,10 @@ class StreamingAPITests(TestCase):
         self.assertEqual(part.byte_size, 8)
 
     def test_successful_replacement_removes_only_old_attachment(self):
-        self.upload("chunks", 0, b"original")
+        self.store_chunk(0, b"original")
         original = self.session.audio_chunks.get()
         with self.captureOnCommitCallbacks(execute=True):
-            self.upload("chunks", 0, b"replacement")
+            self.store_chunk(0, b"replacement")
         replacement = self.session.audio_chunks.get()
         self.assertFalse(original.data.storage.exists(original.data.name))
         self.assertTrue(replacement.data.storage.exists(replacement.data.name))

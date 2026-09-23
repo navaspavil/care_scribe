@@ -1,4 +1,3 @@
-import hashlib
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -7,7 +6,7 @@ from django.utils import timezone
 from rest_framework.authentication import BaseAuthentication, get_authorization_header
 from rest_framework.exceptions import AuthenticationFailed
 
-from scribe.accounts.models import Account, ApiToken
+from scribe.accounts.models import Account
 
 TOKEN_SALT = "scribe.session-token.v1"
 
@@ -15,7 +14,7 @@ TOKEN_SALT = "scribe.session-token.v1"
 @dataclass(frozen=True)
 class Principal:
     account_id: int
-    session_id: int | None = None
+    session_id: int
 
     @property
     def is_authenticated(self):
@@ -46,15 +45,6 @@ class BearerAuthentication(BaseAuthentication):
             secret = parts[1].decode("ascii")
         except UnicodeDecodeError as error:
             raise AuthenticationFailed() from error
-        if secret.startswith("msk_live_"):
-            token = (
-                ApiToken.objects.select_related("account")
-                .filter(digest=hashlib.sha256(secret.encode()).hexdigest())
-                .first()
-            )
-            if token is None or not token.usable:
-                raise AuthenticationFailed()
-            return Principal(token.account_id), token
         if secret.startswith("mss_"):
             try:
                 claims = signing.loads(secret[4:], salt=TOKEN_SALT, max_age=900)

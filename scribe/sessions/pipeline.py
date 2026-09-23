@@ -34,14 +34,6 @@ class OutputResult:
     errors: list = field(default_factory=list)
 
 
-class UnconfiguredPipeline:
-    def transcribe(self, audio, *, language):
-        raise PipelineNotConfigured()
-
-    def structure(self, transcript, declaration):
-        raise PipelineNotConfigured()
-
-
 class ProviderResponseError(Exception):
     pass
 
@@ -64,8 +56,6 @@ class LiteLLMPipeline:
         api_key = getattr(settings, f"{stage}_API_KEY")
         model = getattr(settings, f"{stage}_MODEL").strip()
         timeout = getattr(settings, f"{stage}_TIMEOUT_SECONDS")
-        if provider == "openai_compatible":
-            provider = "openai"
         if (
             not model
             or timeout <= 0

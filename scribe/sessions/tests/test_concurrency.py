@@ -1,16 +1,15 @@
 from concurrent.futures import ThreadPoolExecutor
 from tempfile import TemporaryDirectory
-from threading import Barrier, Event
+from threading import Barrier
 from unittest.mock import patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import close_old_connections, connections
 from django.test import TransactionTestCase, override_settings
-from rest_framework.test import APIClient
 
 from scribe.accounts.models import Account, ApiToken
 from scribe.sessions.api.errors import SessionError
-from scribe.sessions.models import OutboxEvent, ProcessingRun, Session
+from scribe.sessions.models import OutboxEvent, ProcessingRun
 from scribe.sessions.services import (
     commit_session,
     create_session,
@@ -111,49 +110,6 @@ class ConcurrencyTests(TransactionTestCase):
             results = list(pool.map(lambda unused: upload(), range(2)))
         self.assertEqual(sorted(results), [200, 422])
         self.assertEqual(self.session.audio_files.count(), 1)
-
-    def test_in_progress_idempotency_returns_conflict(self):
-        entered = Event()
-        release = Event()
-
-        def delayed_create(*args, **kwargs):
-            entered.set()
-            if not release.wait(timeout=10):
-                raise AssertionError("Concurrent request did not finish")
-            return create_session(*args, **kwargs)
-
-        def request():
-            close_old_connections()
-            try:
-                client = APIClient()
-                client.credentials(HTTP_AUTHORIZATION=f"Bearer {self.secret}")
-                return client.post(
-                    "/api/v1/scribe_sessions",
-                    {"outputs": [{"type": "transcript"}]},
-                    format="json",
-                    HTTP_IDEMPOTENCY_KEY="concurrent",
-                )
-            finally:
-                connections.close_all()
-
-        with (
-            patch(
-                "scribe.sessions.api.views.create_session", side_effect=delayed_create
-            ),
-            ThreadPoolExecutor(max_workers=1) as pool,
-        ):
-            pending = pool.submit(request)
-            try:
-                self.assertTrue(entered.wait(timeout=10))
-                conflict = request()
-                self.assertEqual(conflict.status_code, 409)
-                self.assertEqual(
-                    conflict.data["error"]["code"], "idempotency_in_progress"
-                )
-            finally:
-                release.set()
-            self.assertEqual(pending.result(timeout=10).status_code, 201)
-        self.assertEqual(Session.objects.count(), 2)
 
     def test_concurrent_segment_uploads_enforce_stream_budget(self):
         barrier = Barrier(2)

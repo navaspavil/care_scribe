@@ -10,8 +10,15 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from scribe.accounts.authentication import mint_session_token
 from scribe.accounts.models import Account, ApiToken
-from scribe.sessions.models import AudioSegment, FullRecording, OutboxEvent, Transcript
+from scribe.sessions.models import (
+    AudioSegment,
+    FullRecording,
+    OutboxEvent,
+    Session,
+    Transcript,
+)
 from scribe.sessions.pipeline import OutputResult, TranscriptResult
 from scribe.sessions.processing import process_run
 from scribe.sessions.services import (
@@ -68,9 +75,8 @@ class FullRecordingTests(TestCase):
         override.enable()
         self.addCleanup(override.disable)
         self.account = Account.objects.create(name="Synthetic retry clinic")
-        token, secret = ApiToken.issue(self.account)
+        token, unused_secret = ApiToken.issue(self.account)
         self.client = APIClient()
-        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {secret}")
         self.session = create_session(
             token,
             {
@@ -78,6 +84,8 @@ class FullRecordingTests(TestCase):
                 "outputs": [{"type": "transcript"}, {"type": "note"}],
             },
         )
+        secret, unused_expiry = mint_session_token(self.session)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {secret}")
         for seq, samples in [(1, [300, 400]), (0, [100, 200])]:
             store_part(
                 self.session.pk,
@@ -108,6 +116,7 @@ class FullRecordingTests(TestCase):
         self.assertTrue(
             all(output["status"] == "pending" for output in response.data["outputs"])
         )
+        self.assertEqual(self.retry().status_code, 409)
         process_run(self.session.runs.get().pk)
         self.session.refresh_from_db()
         self.assertEqual(self.session.status, "completed")
@@ -124,14 +133,9 @@ class FullRecordingTests(TestCase):
         self.assertEqual(self.session.audio_files.count(), 0)
         self.assertEqual(self.session.audio_segments.count(), 2)
         self.assertEqual(self.session.audio_segments.first().text, "Old live text")
-        history = self.client.get(f"{self.url}/history").data["history"]
-        self.assertEqual(
-            history[0]["previous_result"]["transcript"]["text"], "Old live transcript"
-        )
-        self.assertEqual(
-            history[0]["previous_result"]["outputs"][0]["result"], {"old": "result"}
-        )
-        self.assertEqual(self.retry().data, response.data)
+        previous_result = self.session.runs.get().previous_result
+        self.assertEqual(previous_result["transcript"]["text"], "Old live transcript")
+        self.assertEqual(previous_result["outputs"][0]["result"], {"old": "result"})
         self.assertEqual(self.session.runs.count(), 1)
         self.assertEqual(self.retry("retry-two").status_code, 202)
         with (
@@ -160,9 +164,7 @@ class FullRecordingTests(TestCase):
         self.assertIsNone(response.data["transcript"])
         self.assertNotIn("private detail", str(response.data))
         self.assertEqual(
-            self.client.get(f"{self.url}/history").data["history"][0][
-                "previous_result"
-            ]["transcript"]["text"],
+            self.session.runs.get().previous_result["transcript"]["text"],
             "Old live transcript",
         )
         self.assertEqual(self.client.post(f"{self.url}/commit").status_code, 409)
@@ -284,10 +286,11 @@ class FullRecordingTests(TestCase):
         self.assertEqual(self.retry("fourth").status_code, 429)
         self.assertEqual(self.session.runs.count(), 3)
         foreign = Account.objects.create(name="Foreign clinic")
-        unused_token, secret = ApiToken.issue(foreign)
+        secret, unused_expiry = mint_session_token(
+            Session.objects.create(account=foreign)
+        )
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {secret}")
         self.assertEqual(self.retry().status_code, 404)
-        self.assertEqual(self.client.get(f"{self.url}/history").status_code, 404)
         self.client.credentials()
         self.assertEqual(self.retry().status_code, 401)
 
@@ -298,10 +301,8 @@ class FullRecordingTests(TestCase):
             ).status_code,
             422,
         )
-        response = self.client.post(f"{self.url}/tokens")
-        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {response.data['token']}")
         self.assertEqual(self.retry().status_code, 202)
-        self.assertEqual(self.client.get(f"{self.url}/history").status_code, 200)
+        self.assertEqual(self.client.get(self.url).status_code, 202)
 
     def test_retry_admission_rollback_preserves_previous_results(self):
         with (

@@ -141,7 +141,8 @@ class ProcessingTests(TestCase):
         self.assertEqual(dispatch_outbox(publisher), 0)
 
     @override_settings(
-        SCRIBE_PIPELINE_BACKEND="scribe.sessions.pipeline.UnconfiguredPipeline"
+        SCRIBE_PIPELINE_BACKEND="scribe.sessions.pipeline.LiteLLMPipeline",
+        STT_MODEL="",
     )
     def test_unconfigured_provider_fails_explicitly_without_transcript(self):
         process_run(self.run.pk)

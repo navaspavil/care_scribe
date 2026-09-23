@@ -1,23 +1,20 @@
 import hashlib
 import logging
 
-from django.db import connection, transaction
+from django.db import transaction
 from django.db.models import F, Max, Sum
 from django.utils import timezone
-from rest_framework.response import Response
 
 from scribe.sessions.api.errors import SessionError
 from scribe.sessions.models import (
     AudioChunk,
     AudioFile,
     AudioSegment,
-    IdempotencyRecord,
     OutboxEvent,
     Output,
     ProcessingRun,
     Session,
     Transcript,
-    session_expiry,
 )
 
 MAX_AUDIO_BYTES = 25 * 1024 * 1024
@@ -287,44 +284,3 @@ def store_part(session_id, upload, seq, *, segment=False, final=False):
         if new_name:
             attachment.data.storage.delete(new_name)
         raise
-
-
-def idempotent_response(request, fingerprint, action):
-    key = request.headers.get("Idempotency-Key")
-    if not key or request.auth is None:
-        return action()
-    if len(key) > 255:
-        raise SessionError("Idempotency-Key is too long")
-    digest = hashlib.sha256(f"{request.auth.pk}:{key}".encode()).digest()
-    lock_id = int.from_bytes(digest[:8], byteorder="big", signed=True)
-    with transaction.atomic():
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT pg_try_advisory_xact_lock(%s)", [lock_id])
-            if not cursor.fetchone()[0]:
-                raise SessionError(
-                    "Request is in progress", code="idempotency_in_progress", status=409
-                )
-        record = IdempotencyRecord.objects.filter(token=request.auth, key=key).first()
-        if record and record.expires_at <= timezone.now():
-            record.delete()
-            record = None
-        if record:
-            if record.fingerprint != fingerprint:
-                raise SessionError(
-                    "Idempotency-Key was used for another request", status=409
-                )
-            if record.response is None:
-                raise SessionError(
-                    "Request is in progress", code="idempotency_in_progress", status=409
-                )
-            return Response(record.response, status=record.status_code)
-        response = action()
-        IdempotencyRecord.objects.create(
-            token=request.auth,
-            key=key,
-            fingerprint=fingerprint,
-            response=response.data,
-            status_code=response.status_code,
-            expires_at=session_expiry(),
-        )
-        return response

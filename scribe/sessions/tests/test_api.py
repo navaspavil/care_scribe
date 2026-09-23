@@ -1,5 +1,5 @@
-import json
 from datetime import timedelta
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -8,13 +8,16 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from scribe.accounts.authentication import mint_session_token
 from scribe.accounts.models import Account, ApiToken
-from scribe.sessions.models import AudioFile, OutboxEvent, Session
+from scribe.sessions.api.serializers import CreateSessionSerializer
+from scribe.sessions.models import AudioSegment, OutboxEvent, Session
+from scribe.sessions.services import create_session
 
 ROOT = "/api/v1/scribe_sessions"
 
 
-class BatchAPITests(TestCase):
+class SessionAPITests(TestCase):
     def setUp(self):
         self.directory = TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -22,35 +25,41 @@ class BatchAPITests(TestCase):
         self.storage_settings.enable()
         self.addCleanup(self.storage_settings.disable)
         self.account = Account.objects.create(name="Clinic")
-        self.token, secret = ApiToken.issue(self.account)
+        self.token, self.account_secret = ApiToken.issue(self.account)
         self.client = APIClient()
-        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {secret}")
 
     def create(self, **kwargs):
-        data = {"outputs": [{"type": "transcript"}], **kwargs}
-        response = self.client.post(ROOT, data, format="json")
-        self.assertEqual(response.status_code, 201, response.data)
-        return response.data["id"]
+        serializer = CreateSessionSerializer(
+            data={"outputs": [{"type": "transcript"}], **kwargs}
+        )
+        serializer.is_valid(raise_exception=True)
+        session = create_session(self.token, serializer.validated_data)
+        secret, unused_expiry = mint_session_token(session)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {secret}")
+        return session.pk
 
-    def upload(self, session_id, content=b"synthetic-audio", content_type="audio/wav"):
+    def upload(
+        self, session_id, content=b"synthetic-audio", content_type="audio/wav", seq=0
+    ):
         return self.client.post(
-            f"{ROOT}/{session_id}/audio",
+            f"{ROOT}/{session_id}/audio/segments",
             {
-                "audio": SimpleUploadedFile(
+                "seq": seq,
+                "segment": SimpleUploadedFile(
                     "recording.wav", content, content_type=content_type
-                )
+                ),
             },
             format="multipart",
         )
 
-    def test_batch_workflow_and_storage(self):
+    def test_segment_workflow_and_private_storage(self):
         session_id = self.create()
         self.assertEqual(self.client.get(f"{ROOT}/{session_id}").status_code, 202)
         self.assertEqual(
             self.upload(session_id, content_type="audio/wav;codecs=pcm").status_code,
             200,
         )
-        attachment = AudioFile.objects.get(session_id=session_id)
+        attachment = AudioSegment.objects.get(session_id=session_id)
         self.assertEqual(attachment.content_type, "audio/wav")
         with attachment.data.open("rb") as stored:
             self.assertEqual(stored.read(), b"synthetic-audio")
@@ -63,63 +72,31 @@ class BatchAPITests(TestCase):
         )
         self.assertEqual(self.upload(session_id).status_code, 409)
 
-    def test_account_and_scoped_auth(self):
-        session_id = self.create()
+    def test_scoped_access_and_account_tokens_rejected(self):
         other_session_id = self.create()
-        response = self.client.post(f"{ROOT}/{session_id}/tokens")
-        self.assertEqual(response.status_code, 201)
-        browser = APIClient()
-        browser.credentials(HTTP_AUTHORIZATION=f"Bearer {response.data['token']}")
-        self.assertEqual(browser.get(f"{ROOT}/{session_id}").status_code, 202)
-        self.assertEqual(browser.get(f"{ROOT}/{other_session_id}").status_code, 404)
-        self.assertEqual(browser.get(ROOT).status_code, 401)
-        self.assertEqual(browser.post(f"{ROOT}/{session_id}/tokens").status_code, 401)
-        self.assertEqual(browser.get(ROOT).content, b"")
-        foreign = Account.objects.create(name="Other clinic")
-        unused_token, secret = ApiToken.issue(foreign)
-        browser.credentials(HTTP_AUTHORIZATION=f"Bearer {secret}")
-        self.assertEqual(browser.get(f"{ROOT}/{session_id}").status_code, 404)
-        self.assertEqual(browser.get(ROOT).data, {"scribe_sessions": []})
-        self.assertEqual(APIClient().get(ROOT).content, b"")
-        self.assertEqual(APIClient().get(ROOT).status_code, 401)
-
-    def test_idempotency_raw_body_and_commit(self):
-        raw = json.dumps({"outputs": [{"type": "transcript"}]})
-        headers = {"HTTP_IDEMPOTENCY_KEY": "create-one"}
-        first = self.client.post(ROOT, raw, content_type="application/json", **headers)
-        replay = self.client.post(ROOT, raw, content_type="application/json", **headers)
-        self.assertEqual(first.data, replay.data)
-        self.assertEqual(Session.objects.count(), 1)
-        conflict = self.client.post(
-            ROOT, raw + " ", content_type="application/json", **headers
+        session_id = self.create()
+        self.assertEqual(self.client.get(f"{ROOT}/{session_id}").status_code, 202)
+        for path in (
+            f"{ROOT}/{other_session_id}",
+            f"{ROOT}/{other_session_id}/audio/segments",
+            f"{ROOT}/{other_session_id}/commit",
+            f"{ROOT}/{other_session_id}/retry",
+        ):
+            method = "get" if path == f"{ROOT}/{other_session_id}" else "post"
+            self.assertEqual(getattr(self.client, method)(path).status_code, 404)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {self.account_secret}")
+        self.assertEqual(self.client.get(f"{ROOT}/{session_id}").status_code, 401)
+        foreign = Session.objects.create(
+            account=Account.objects.create(name="Other clinic")
         )
-        self.assertEqual(conflict.status_code, 409)
-        session_id = first.data["id"]
-        self.upload(session_id)
-        url = f"{ROOT}/{session_id}/commit"
-        first = self.client.post(url, HTTP_IDEMPOTENCY_KEY="commit-one")
-        replay = self.client.post(url, HTTP_IDEMPOTENCY_KEY="commit-one")
-        self.assertEqual(first.data, replay.data)
-        self.assertEqual(replay.status_code, 202)
-        self.assertEqual(OutboxEvent.objects.count(), 1)
+        secret, unused_expiry = mint_session_token(foreign)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {secret}")
+        self.assertEqual(self.client.get(f"{ROOT}/{session_id}").status_code, 404)
+        response = APIClient().get(f"{ROOT}/{session_id}")
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.content, b"")
 
     def test_validation_and_limits(self):
-        for data in (
-            {"outputs": []},
-            {"outputs": [{"type": "form"}]},
-            {
-                "outputs": [
-                    {"type": "form", "fields": [{"key": "a", "type": "single_select"}]}
-                ]
-            },
-            {
-                "outputs": [{"type": "transcript"}],
-                "callback_url": "https://example.org",
-            },
-        ):
-            self.assertEqual(
-                self.client.post(ROOT, data, format="json").status_code, 422
-            )
         session_id = self.create()
         self.assertEqual(
             self.client.post(f"{ROOT}/{session_id}/commit").status_code, 422
@@ -129,8 +106,8 @@ class BatchAPITests(TestCase):
         )
         with patch("scribe.sessions.services.MAX_AUDIO_BYTES", 4):
             self.assertEqual(self.upload(session_id, b"123").status_code, 200)
-            self.assertEqual(self.upload(session_id, b"45").status_code, 422)
-        self.assertEqual(AudioFile.objects.filter(session_id=session_id).count(), 1)
+            self.assertEqual(self.upload(session_id, b"45", seq=1).status_code, 422)
+        self.assertEqual(AudioSegment.objects.filter(session_id=session_id).count(), 1)
 
     def test_expiry_and_terminal_http_codes(self):
         session_id = self.create()
@@ -152,28 +129,25 @@ class BatchAPITests(TestCase):
                 self.client.get(f"{ROOT}/{session_id}").status_code, http_status
             )
 
-    def test_invalid_revoked_and_expired_tokens_are_empty_401(self):
+    def test_invalid_expired_and_inactive_account_tokens_are_empty_401(self):
         session_id = self.create()
-        response = self.client.post(f"{ROOT}/{session_id}/tokens")
-        browser = APIClient()
-        browser.credentials(HTTP_AUTHORIZATION=f"Bearer {response.data['token']}broken")
-        self.assertEqual(browser.get(f"{ROOT}/{session_id}").status_code, 401)
-        browser.credentials(HTTP_AUTHORIZATION=f"Bearer {response.data['token']}")
+        secret, unused_expiry = mint_session_token(Session.objects.get(pk=session_id))
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {secret}broken")
+        self.assertEqual(self.client.get(f"{ROOT}/{session_id}").status_code, 401)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {secret}")
         with patch(
             "scribe.accounts.authentication.timezone.now",
             return_value=timezone.now() + timedelta(minutes=16),
         ):
-            self.assertEqual(browser.get(f"{ROOT}/{session_id}").status_code, 401)
-        self.token.active = False
-        self.token.save()
-        response = self.client.get(ROOT)
+            self.assertEqual(self.client.get(f"{ROOT}/{session_id}").status_code, 401)
+        self.account.active = False
+        self.account.save()
+        response = self.client.get(f"{ROOT}/{session_id}")
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.content, b"")
 
     def test_browser_upload_commit_and_no_idempotency_replay(self):
         session_id = self.create()
-        response = self.client.post(f"{ROOT}/{session_id}/tokens")
-        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {response.data['token']}")
         self.assertEqual(self.upload(session_id).status_code, 200)
         url = f"{ROOT}/{session_id}/commit"
         self.assertEqual(
@@ -184,26 +158,41 @@ class BatchAPITests(TestCase):
         )
 
     def test_upload_transaction_failure_removes_blob(self):
-        from pathlib import Path
-
         session_id = self.create()
         with patch(
-            "scribe.sessions.services.AudioFile.save",
+            "scribe.sessions.services.AudioSegment.save",
             side_effect=RuntimeError("private detail"),
         ):
             response = self.upload(session_id)
         self.assertEqual(response.status_code, 500)
         self.assertNotIn(b"private detail", response.content)
-        self.assertFalse(AudioFile.objects.exists())
-        self.assertEqual(list(Path(self.directory.name).iterdir()), [])
+        self.assertFalse(AudioSegment.objects.exists())
+        self.assertFalse(
+            any(path.is_file() for path in Path(self.directory.name).rglob("*"))
+        )
 
-    def test_inline_fields_validation_and_deferred_features(self):
-        declarations = [
-            {"type": "form", "fields": [{"key": "name", "type": "string"}]},
-            {"type": "note", "template_ref": "Synthetic note prompt"},
-        ]
-        self.create(outputs=declarations)
+    def test_output_validation(self):
+        valid = CreateSessionSerializer(
+            data={
+                "outputs": [
+                    {"type": "form", "fields": [{"key": "name", "type": "string"}]},
+                    {"type": "note", "template_ref": "Synthetic note prompt"},
+                ]
+            }
+        )
+        self.assertTrue(valid.is_valid(), valid.errors)
         for data in (
+            {"outputs": []},
+            {"outputs": [{"type": "form"}]},
+            {
+                "outputs": [
+                    {"type": "form", "fields": [{"key": "a", "type": "single_select"}]}
+                ]
+            },
+            {
+                "outputs": [{"type": "transcript"}],
+                "callback_url": "https://example.org",
+            },
             {
                 "outputs": [
                     {"type": "form", "fields": [{"key": "a", "type": "string"}] * 2}
@@ -213,6 +202,5 @@ class BatchAPITests(TestCase):
             {"outputs": [{"type": "note", "page_id": 1}]},
             {"outputs": [{"type": "transcript"}], "modality": "document"},
         ):
-            self.assertEqual(
-                self.client.post(ROOT, data, format="json").status_code, 422
-            )
+            with self.subTest(data=data):
+                self.assertFalse(CreateSessionSerializer(data=data).is_valid())
