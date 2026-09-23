@@ -11,3 +11,4 @@ htmlcov/
 storage/
 staticfiles/
 .DS_Store
+.idea/
