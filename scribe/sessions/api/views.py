@@ -9,7 +9,7 @@ from rest_framework.views import APIView
 from scribe.accounts.authentication import BearerAuthentication, mint_session_token
 from scribe.sessions.api.errors import SessionError, handle_exception
 from scribe.sessions.api.serializers import CreateSessionSerializer, serialize_session
-from scribe.sessions.models import Session
+from scribe.sessions.models import CareSession, Session
 from scribe.sessions.services import (
     check_expiry,
     commit_session,
@@ -130,9 +130,11 @@ class RetrySession(SessionAPIView):
     def post(self, request, session_id):
         self.find_session(session_id)
         if request.data:
-            raise SessionError(
-                "Retry takes no options and always transcribes the full recording"
-            )
+            care_session = CareSession.objects.filter(session_id=session_id).exists()
+            if not care_session or request.data != {"scope": "transcription"}:
+                raise SessionError(
+                    "Retry always transcribes the full recording. Use transcription retry; edited-transcript retry is not supported."
+                )
         fingerprint = hashlib.sha256(
             f"full-recording-retry:{session_id}".encode()
         ).hexdigest()

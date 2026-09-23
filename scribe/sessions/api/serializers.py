@@ -2,7 +2,7 @@ import math
 
 from rest_framework import serializers
 
-from scribe.sessions.models import Transcript
+from scribe.sessions.models import CareSession, Transcript
 
 
 class InlineFieldSerializer(serializers.Serializer):
@@ -79,6 +79,7 @@ class CreateSessionSerializer(serializers.Serializer):
 
 
 def serialize_session(session):
+    care_client = CareSession.objects.filter(session=session).exists()
     segments = list(session.audio_segments.all())
     try:
         stored = session.transcript
@@ -123,7 +124,14 @@ def serialize_session(session):
                 "status": output.status,
                 "attempt": output.attempt,
                 "result": output.result,
-                "errors": output.errors,
+                "errors": [
+                    error.get("message", error.get("code", "Processing failed"))
+                    if isinstance(error, dict)
+                    else str(error)
+                    for error in output.errors
+                ]
+                if care_client
+                else output.errors,
             }
             for output in session.outputs.all()
         ],

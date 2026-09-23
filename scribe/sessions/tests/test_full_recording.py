@@ -31,6 +31,19 @@ def wav_bytes(samples, rate=16000):
     return buffer.getvalue()
 
 
+def float_wav_bytes(samples):
+    data = struct.pack(f"<{len(samples)}f", *samples)
+    return (
+        b"RIFF"
+        + struct.pack("<I", 36 + len(data))
+        + b"WAVEfmt "
+        + struct.pack("<IHHIIHH", 16, 3, 1, 16000, 64000, 4, 32)
+        + b"data"
+        + struct.pack("<I", len(data))
+        + data
+    )
+
+
 class FullPipeline:
     def transcribe(self, audio, *, language):
         with wave.open(audio, "rb") as recording:
@@ -79,7 +92,7 @@ class FullRecordingTests(TestCase):
         self.session.outputs.update(status="success", result={"old": "result"})
         self.session.status = "completed"
         self.session.save()
-        self.url = f"/api/v2/scribe_sessions/{self.session.pk}"
+        self.url = f"/api/v1/scribe_sessions/{self.session.pk}"
 
     def retry(self, key="retry-one"):
         return self.client.post(
@@ -215,6 +228,51 @@ class FullRecordingTests(TestCase):
         self.assertEqual(
             self.session.runs.get().error_code, "recording_assembly_failed"
         )
+
+    def test_care_float_wav_segments_retry_without_changing_originals(self):
+        originals = []
+        for segment, samples in zip(
+            self.session.audio_segments.all(), ([100, 200], [300, 400]), strict=True
+        ):
+            data = float_wav_bytes([sample / 32768 for sample in samples])
+            segment.data.save("float.wav", SimpleUploadedFile("float.wav", data))
+            originals.append(data)
+        self.assertEqual(self.retry().status_code, 202)
+        process_run(self.session.runs.get().pk)
+        self.session.refresh_from_db()
+        self.assertEqual(self.session.status, "completed")
+        for segment, original in zip(
+            self.session.audio_segments.all(), originals, strict=True
+        ):
+            with segment.data.open("rb") as source:
+                self.assertEqual(source.read(), original)
+
+    def test_invalid_float_audio_fails_without_provider_call(self):
+        segment = self.session.audio_segments.get(seq=1)
+        for index, data in enumerate(
+            (
+                float_wav_bytes([float("nan")]),
+                float_wav_bytes([float("inf")]),
+                float_wav_bytes([0.5])[:-1],
+            )
+        ):
+            with self.subTest(index=index):
+                segment.data.save(
+                    "invalid.wav", SimpleUploadedFile("invalid.wav", data)
+                )
+                self.session.status = "completed"
+                self.session.save()
+                self.assertEqual(
+                    self.retry(key=f"invalid-float-{index}").status_code, 202
+                )
+                with patch.object(FullPipeline, "transcribe") as transcribe:
+                    process_run(self.session.runs.latest("number").pk)
+                transcribe.assert_not_called()
+                self.assertEqual(
+                    self.session.runs.latest("number").error_code,
+                    "recording_assembly_failed",
+                )
+                self.assertFalse(FullRecording.objects.exists())
 
     def test_retry_limit_expiry_and_auth(self):
         self.session.expires_at = timezone.now() - timedelta(days=1)

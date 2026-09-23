@@ -44,6 +44,17 @@ class Session(models.Model):
         return self.expires_at < timezone.now()
 
 
+class CareSession(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    session = models.OneToOneField(Session, on_delete=models.CASCADE)
+    care_url = models.URLField()
+    user_id = models.UUIDField()
+    facility_id = models.UUIDField()
+
+    def __str__(self):
+        return f"CARE session {self.pk}"
+
+
 class Output(models.Model):
     class Status(models.TextChoices):
         PENDING = "pending"

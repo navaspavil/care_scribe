@@ -19,7 +19,7 @@ from scribe.sessions.streaming import (
     process_segment,
 )
 
-ROOT = "/api/v2/scribe_sessions"
+ROOT = "/api/v1/scribe_sessions"
 
 
 class StreamingPipeline:

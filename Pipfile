@@ -13,6 +13,9 @@ gunicorn = "~=23.0"
 django-storages = {extras = ["s3"], version = "~=1.14.0"}
 httpx = "~=0.28.0"
 jsonschema = "~=4.26.0"
+django-cors-headers = "~=4.9.0"
+soundfile = "~=0.13.1"
+litellm = "==1.102.1"
 
 [dev-packages]
 ruff = "~=0.14.0"

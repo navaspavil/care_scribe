@@ -18,12 +18,14 @@ INSTALLED_APPS = [
     "django.contrib.messages",
     "django.contrib.staticfiles",
     "rest_framework",
+    "corsheaders",
     "scribe.core",
     "scribe.accounts",
     "scribe.sessions",
 ]
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "corsheaders.middleware.CorsMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -110,7 +112,14 @@ CELERY_BEAT_SCHEDULE = {
         "schedule": 5.0,
     },
 }
-SCRIBE_PIPELINE_BACKEND = "scribe.sessions.pipeline.OpenAICompatiblePipeline"
+SCRIBE_PIPELINE_BACKEND = "scribe.sessions.pipeline.LiteLLMPipeline"
+CARE_API_URL = env("CARE_API_URL", default="")
+CARE_ACCOUNT_ID = env.int("CARE_ACCOUNT_ID", default=0)
+CORS_ALLOWED_ORIGINS = env.list("CORS_ALLOWED_ORIGINS", default=[])
+CORS_URLS_REGEX = r"^/api/"
+CORS_ALLOW_HEADERS = ["authorization", "content-type", "accept", "idempotency-key"]
+CORS_EXPOSE_HEADERS = ["Retry-After"]
+CARE_REQUIRED_PERMISSION = env("CARE_REQUIRED_PERMISSION", default="can_use_filly")
 SCRIBE_RUN_MAX_ATTEMPTS = 3
 REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
@@ -118,17 +127,18 @@ REST_FRAMEWORK = {
     "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
 }
 
-STT_PROVIDER = env("STT_PROVIDER", default="openai_compatible")
-STT_BASE_URL = env("STT_BASE_URL", default="https://api.groq.com/openai/v1")
-STT_MODEL = env("STT_MODEL", default="whisper-large-v3")
-STT_API_KEY = env("STT_API_KEY", default=env("GROQ_API_KEY", default=""))
+STT_PROVIDER = env("STT_PROVIDER", default="")
+STT_BASE_URL = env("STT_BASE_URL", default="")
+STT_MODEL = env("STT_MODEL", default="")
+STT_API_KEY = env("STT_API_KEY", default="")
+STT_API_VERSION = env("STT_API_VERSION", default="")
+STT_RESPONSE_FORMAT = env("STT_RESPONSE_FORMAT", default="json")
 STT_TIMEOUT_SECONDS = env.int("STT_TIMEOUT_SECONDS", default=120)
-EXTRACTION_PROVIDER = env("EXTRACTION_PROVIDER", default="openai_compatible")
-EXTRACTION_BASE_URL = env(
-    "EXTRACTION_BASE_URL", default="https://api.groq.com/openai/v1"
-)
-EXTRACTION_MODEL = env("EXTRACTION_MODEL", default="openai/gpt-oss-120b")
-EXTRACTION_API_KEY = env("EXTRACTION_API_KEY", default=env("GROQ_API_KEY", default=""))
+EXTRACTION_PROVIDER = env("EXTRACTION_PROVIDER", default="")
+EXTRACTION_BASE_URL = env("EXTRACTION_BASE_URL", default="")
+EXTRACTION_MODEL = env("EXTRACTION_MODEL", default="")
+EXTRACTION_API_KEY = env("EXTRACTION_API_KEY", default="")
+EXTRACTION_API_VERSION = env("EXTRACTION_API_VERSION", default="")
 EXTRACTION_TIMEOUT_SECONDS = env.int("EXTRACTION_TIMEOUT_SECONDS", default=120)
 EXTRACTION_RESPONSE_FORMAT = env("EXTRACTION_RESPONSE_FORMAT", default="json_schema")
 EXTRACTION_MAX_COMPLETION_TOKENS = env.int(

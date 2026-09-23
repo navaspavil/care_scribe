@@ -128,7 +128,7 @@ class ConcurrencyTests(TransactionTestCase):
                 client = APIClient()
                 client.credentials(HTTP_AUTHORIZATION=f"Bearer {self.secret}")
                 return client.post(
-                    "/api/v2/scribe_sessions",
+                    "/api/v1/scribe_sessions",
                     {"outputs": [{"type": "transcript"}]},
                     format="json",
                     HTTP_IDEMPOTENCY_KEY="concurrent",

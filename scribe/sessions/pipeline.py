@@ -1,12 +1,20 @@
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import httpx
 from django.conf import settings
 
 from scribe.sessions.schema import build_schemas, parse_json, validate_output
+
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
+import litellm  # noqa: E402
+
+litellm.telemetry = False
+litellm.turn_off_message_logging = True
+litellm.suppress_debug_info = True
 
 
 class PipelineNotConfigured(Exception):
@@ -49,20 +57,24 @@ EXTRACTION_POLICY = (
 )
 
 
-class OpenAICompatiblePipeline:
+class LiteLLMPipeline:
     def configuration(self, stage):
-        provider = getattr(settings, f"{stage}_PROVIDER")
-        base_url = getattr(settings, f"{stage}_BASE_URL").rstrip("/")
+        provider = getattr(settings, f"{stage}_PROVIDER").strip()
+        base_url = getattr(settings, f"{stage}_BASE_URL").strip().rstrip("/")
         api_key = getattr(settings, f"{stage}_API_KEY")
-        model = getattr(settings, f"{stage}_MODEL")
+        model = getattr(settings, f"{stage}_MODEL").strip()
         timeout = getattr(settings, f"{stage}_TIMEOUT_SECONDS")
-        parsed = urlsplit(base_url)
+        if provider == "openai_compatible":
+            provider = "openai"
         if (
-            provider != "openai_compatible"
-            or not api_key
-            or not model
+            not model
             or timeout <= 0
-            or parsed.scheme not in {"https", "http"}
+            or (provider and provider not in litellm.provider_list)
+        ):
+            raise PipelineNotConfigured()
+        parsed = urlsplit(base_url)
+        if base_url and (
+            parsed.scheme not in {"https", "http"}
             or not parsed.hostname
             or parsed.username is not None
             or parsed.password is not None
@@ -70,22 +82,32 @@ class OpenAICompatiblePipeline:
             or parsed.fragment
         ):
             raise PipelineNotConfigured()
-        return base_url, api_key, model, timeout
+        options = {
+            "model": model,
+            "timeout": timeout,
+            "num_retries": 0,
+            "max_retries": 0,
+        }
+        for key, value in (
+            ("custom_llm_provider", provider),
+            ("api_base", base_url),
+            ("api_key", api_key),
+            ("api_version", getattr(settings, f"{stage}_API_VERSION")),
+        ):
+            if value:
+                options[key] = value
+        return options
 
     def transcribe(self, audio, *, language):
-        base_url, api_key, model, timeout = self.configuration("STT")
-        data = {"model": model, "response_format": "verbose_json"}
+        options = self.configuration("STT")
+        mode = settings.STT_RESPONSE_FORMAT
+        if mode not in {"json", "verbose_json"}:
+            raise PipelineNotConfigured()
+        options["response_format"] = mode
         if language and language.lower() != "auto":
-            data["language"] = language
-        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
-            response = client.post(
-                f"{base_url}/audio/transcriptions",
-                headers={"Authorization": f"Bearer {api_key}"},
-                data=data,
-                files={"file": (Path(audio.name).name, audio)},
-            )
-            response.raise_for_status()
-            payload = response.json()
+            options["language"] = language
+        response = litellm.transcription(file=(Path(audio.name).name, audio), **options)
+        payload = response.model_dump() if hasattr(response, "model_dump") else response
         if not isinstance(payload, dict):
             raise ProviderResponseError()
         text, detected = payload.get("text"), payload.get("language")
@@ -96,7 +118,7 @@ class OpenAICompatiblePipeline:
         return TranscriptResult(text, detected)
 
     def complete(self, messages, schema):
-        base_url, api_key, model, timeout = self.configuration("EXTRACTION")
+        options = self.configuration("EXTRACTION")
         mode = settings.EXTRACTION_RESPONSE_FORMAT
         if mode not in {"json_schema", "json_object"}:
             raise PipelineNotConfigured()
@@ -109,20 +131,15 @@ class OpenAICompatiblePipeline:
             }
         if settings.EXTRACTION_MAX_COMPLETION_TOKENS <= 0:
             raise PipelineNotConfigured()
-        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
-            response = client.post(
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json={
-                    "model": model,
-                    "messages": messages,
-                    "response_format": response_format,
-                    "max_completion_tokens": settings.EXTRACTION_MAX_COMPLETION_TOKENS,
-                    "stream": False,
-                },
-            )
-            response.raise_for_status()
-            payload = response.json()
+        response = litellm.completion(
+            **options,
+            messages=messages,
+            response_format=response_format,
+            max_completion_tokens=settings.EXTRACTION_MAX_COMPLETION_TOKENS,
+            stream=False,
+            drop_params=False,
+        )
+        payload = response.model_dump() if hasattr(response, "model_dump") else response
         try:
             choice = payload["choices"][0]
             message = choice["message"]

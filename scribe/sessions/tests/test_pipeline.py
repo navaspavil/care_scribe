@@ -1,15 +1,20 @@
 import json
+from copy import deepcopy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from tempfile import TemporaryDirectory
+from threading import Thread
 from unittest.mock import patch
 
-import httpx
+import litellm
+import openai
+from django.conf import settings
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import SimpleTestCase, TestCase, override_settings
 
 from scribe.accounts.models import Account, ApiToken
 from scribe.sessions.pipeline import (
-    OpenAICompatiblePipeline,
+    LiteLLMPipeline,
     PipelineNotConfigured,
     ProviderResponseError,
 )
@@ -41,41 +46,43 @@ def completion(data, *, finish_reason="stop", refusal=None):
     }
 
 
-class ProviderHTTPMixin:
-    def mock_http(self, payloads):
+class ProviderSDKMixin:
+    def mock_sdk(self, payloads):
         self.requests = []
-        client_class = httpx.Client
 
-        def respond(request):
-            self.requests.append(request)
+        def respond(**kwargs):
+            self.requests.append(
+                {
+                    key: value if key == "file" else deepcopy(value)
+                    for key, value in kwargs.items()
+                }
+            )
             payload = payloads.pop(0)
             if isinstance(payload, Exception):
                 raise payload
-            if isinstance(payload, httpx.Response):
-                return payload
-            return httpx.Response(200, json=payload)
+            return payload
 
-        mocked = patch(
-            "scribe.sessions.pipeline.httpx.Client",
-            side_effect=lambda **kwargs: client_class(
-                transport=httpx.MockTransport(respond), **kwargs
-            ),
-        )
-        mocked.start()
-        self.addCleanup(mocked.stop)
+        for method in ("transcription", "completion"):
+            mocked = patch(
+                f"scribe.sessions.pipeline.litellm.{method}", side_effect=respond
+            )
+            mocked.start()
+            self.addCleanup(mocked.stop)
 
 
 @override_settings(
+    STT_PROVIDER="openai",
     STT_API_KEY="test-stt-key",
     STT_BASE_URL="https://speech.example/v1/",
     STT_MODEL="configured-whisper",
     STT_TIMEOUT_SECONDS=17,
+    EXTRACTION_PROVIDER="anthropic",
     EXTRACTION_API_KEY="test-extraction-key",
     EXTRACTION_BASE_URL="https://extract.example/v1",
     EXTRACTION_MODEL="configured-extractor",
     EXTRACTION_TIMEOUT_SECONDS=23,
 )
-class ProviderContractTests(ProviderHTTPMixin, SimpleTestCase):
+class ProviderContractTests(ProviderSDKMixin, SimpleTestCase):
     def test_strict_form_sends_descriptions_once_in_schema(self):
         declaration = {
             "type": "form",
@@ -88,9 +95,9 @@ class ProviderContractTests(ProviderHTTPMixin, SimpleTestCase):
                 }
             ],
         }
-        self.mock_http([completion({"care": "Nurse"})])
-        OpenAICompatiblePipeline().structure("Care by Nurse.", declaration)
-        body = json.loads(self.requests[0].content)
+        self.mock_sdk([completion({"care": "Nurse"})])
+        LiteLLMPipeline().structure("Care by Nurse.", declaration)
+        body = self.requests[0]
         self.assertEqual(
             body["messages"], [{"role": "user", "content": "Care by Nurse."}]
         )
@@ -98,16 +105,17 @@ class ProviderContractTests(ProviderHTTPMixin, SimpleTestCase):
         self.assertEqual(prop["description"], declaration["fields"][0]["description"])
         self.assertEqual(prop["enum"], ["Nurse", None])
         self.assertEqual(
-            self.requests[0].content.count(b"Only extract explicitly stated care."), 1
+            json.dumps(self.requests[0]).count("Only extract explicitly stated care."),
+            1,
         )
 
     def test_strict_note_uses_exact_prompt_and_label(self):
-        self.mock_http([completion({"note": None})])
-        OpenAICompatiblePipeline().structure(
+        self.mock_sdk([completion({"note": None})])
+        LiteLLMPipeline().structure(
             "Synthetic transcript",
             {"type": "note", "template_ref": "Use SOAP headings"},
         )
-        body = json.loads(self.requests[0].content)
+        body = self.requests[0]
         self.assertEqual(
             body["messages"],
             [
@@ -123,17 +131,17 @@ class ProviderContractTests(ProviderHTTPMixin, SimpleTestCase):
         )
 
     def test_strict_blank_note_prompt_is_omitted(self):
-        self.mock_http([completion({"note": None})])
-        OpenAICompatiblePipeline().structure(
+        self.mock_sdk([completion({"note": None})])
+        LiteLLMPipeline().structure(
             "Synthetic transcript", {"type": "note", "template_ref": "  "}
         )
-        body = json.loads(self.requests[0].content)
+        body = self.requests[0]
         self.assertEqual(
             body["messages"], [{"role": "user", "content": "Synthetic transcript"}]
         )
 
     def test_independent_endpoints_credentials_models_and_timeouts(self):
-        self.mock_http(
+        self.mock_sdk(
             [
                 {"text": "Synthetic transcript", "language": "en"},
                 completion({"note": None}),
@@ -141,27 +149,26 @@ class ProviderContractTests(ProviderHTTPMixin, SimpleTestCase):
         )
         audio = BytesIO(b"unchanged bytes")
         audio.name = "recording.webm"
-        pipeline = OpenAICompatiblePipeline()
+        pipeline = LiteLLMPipeline()
         pipeline.transcribe(audio, language="ml")
         result = pipeline.structure("Synthetic transcript", {"type": "note"})
         self.assertTrue(result.valid)
         speech, extraction = self.requests
-        self.assertEqual(
-            str(speech.url), "https://speech.example/v1/audio/transcriptions"
-        )
-        self.assertEqual(speech.headers["authorization"], "Bearer test-stt-key")
-        self.assertIn(b"unchanged bytes", speech.content)
-        self.assertIn(b"configured-whisper", speech.content)
-        self.assertIn(b'name="language"\r\n\r\nml', speech.content)
-        self.assertEqual(speech.extensions["timeout"]["read"], 17)
-        self.assertEqual(
-            str(extraction.url), "https://extract.example/v1/chat/completions"
-        )
-        self.assertEqual(
-            extraction.headers["authorization"], "Bearer test-extraction-key"
-        )
-        self.assertEqual(extraction.extensions["timeout"]["read"], 23)
-        body = json.loads(extraction.content)
+        self.assertEqual(speech["api_base"], "https://speech.example/v1")
+        self.assertEqual(speech["api_key"], "test-stt-key")
+        self.assertEqual(speech["file"][1].getvalue(), b"unchanged bytes")
+        self.assertEqual(speech["model"], "configured-whisper")
+        self.assertEqual(speech["language"], "ml")
+        self.assertEqual(speech["timeout"], 17)
+        self.assertEqual(speech["custom_llm_provider"], "openai")
+        self.assertEqual(extraction["custom_llm_provider"], "anthropic")
+        self.assertEqual(extraction["api_base"], "https://extract.example/v1")
+        self.assertEqual(extraction["api_key"], "test-extraction-key")
+        self.assertEqual(extraction["timeout"], 23)
+        for options in (speech, extraction):
+            self.assertEqual(options["num_retries"], 0)
+            self.assertEqual(options["max_retries"], 0)
+        body = extraction
         self.assertEqual(body["model"], "configured-extractor")
         self.assertFalse(body["stream"])
         self.assertEqual(body["response_format"]["type"], "json_schema")
@@ -169,14 +176,14 @@ class ProviderContractTests(ProviderHTTPMixin, SimpleTestCase):
         self.assertEqual(body["max_completion_tokens"], 4096)
 
     def test_form_repairs_invalid_bounds_once(self):
-        self.mock_http(
+        self.mock_sdk(
             [completion({"days": -1}), completion({"days": 4, "fever": None})]
         )
-        result = OpenAICompatiblePipeline().structure("Symptoms for four days.", FORM)
+        result = LiteLLMPipeline().structure("Symptoms for four days.", FORM)
         self.assertTrue(result.valid)
         self.assertEqual(result.data, {"days": 4, "fever": None})
         self.assertEqual(len(self.requests), 2)
-        body = json.loads(self.requests[1].content)
+        body = self.requests[1]
         self.assertEqual(len(body["messages"]), 3)
         self.assertIn("minimum", body["messages"][-1]["content"])
         self.assertEqual(
@@ -184,8 +191,8 @@ class ProviderContractTests(ProviderHTTPMixin, SimpleTestCase):
         )
 
     def test_second_invalid_result_is_partial_without_third_call(self):
-        self.mock_http([completion({"severity": "other"}), completion({"days": -2})])
-        result = OpenAICompatiblePipeline().structure("Synthetic transcript", FORM)
+        self.mock_sdk([completion({"severity": "other"}), completion({"days": -2})])
+        result = LiteLLMPipeline().structure("Synthetic transcript", FORM)
         self.assertFalse(result.valid)
         self.assertEqual(result.data, {"days": -2})
         self.assertEqual(result.errors[0]["rule"], "minimum")
@@ -205,11 +212,9 @@ class ProviderContractTests(ProviderHTTPMixin, SimpleTestCase):
                         if repairing
                         else [response]
                     )
-                    self.mock_http(payloads)
+                    self.mock_sdk(payloads)
                     with self.assertRaises(ProviderResponseError):
-                        OpenAICompatiblePipeline().structure(
-                            "Synthetic transcript", FORM
-                        )
+                        LiteLLMPipeline().structure("Synthetic transcript", FORM)
                     self.assertEqual(len(self.requests), 2 if repairing else 1)
                     self.doCleanups()
 
@@ -225,24 +230,23 @@ class ProviderContractTests(ProviderHTTPMixin, SimpleTestCase):
             with self.subTest(content=content):
                 payload = completion({})
                 payload["choices"][0]["message"]["content"] = content
-                self.mock_http([payload])
+                self.mock_sdk([payload])
                 with self.assertRaises(ProviderResponseError):
-                    OpenAICompatiblePipeline().structure("Synthetic transcript", FORM)
+                    LiteLLMPipeline().structure("Synthetic transcript", FORM)
                 self.assertEqual(len(self.requests), 1)
                 self.doCleanups()
 
     def test_http_errors_and_timeout_are_not_retried(self):
         for response in (
-            httpx.Response(401, text="secret provider details"),
-            httpx.Response(429, headers={"Retry-After": "60"}),
-            httpx.Response(500),
-            httpx.Response(302, headers={"Location": "https://untrusted.example"}),
-            httpx.ReadTimeout("secret timeout details"),
+            litellm.AuthenticationError("secret", "test", "openai"),
+            litellm.RateLimitError("secret", "test", "openai"),
+            litellm.InternalServerError("secret", "openai", "test"),
+            litellm.Timeout("secret", "test", "openai"),
         ):
             with self.subTest(response=response):
-                self.mock_http([response])
-                with self.assertRaises(httpx.HTTPError):
-                    OpenAICompatiblePipeline().structure("Synthetic transcript", FORM)
+                self.mock_sdk([response])
+                with self.assertRaises(type(response)):
+                    LiteLLMPipeline().structure("Synthetic transcript", FORM)
                 self.assertEqual(len(self.requests), 1)
                 self.doCleanups()
 
@@ -254,16 +258,16 @@ class ProviderContractTests(ProviderHTTPMixin, SimpleTestCase):
             {"text": "hello", "language": []},
         ):
             with self.subTest(payload=payload):
-                self.mock_http([payload])
+                self.mock_sdk([payload])
                 audio = BytesIO(b"audio")
                 audio.name = "audio.wav"
                 with self.assertRaises(ProviderResponseError):
-                    OpenAICompatiblePipeline().transcribe(audio, language="auto")
+                    LiteLLMPipeline().transcribe(audio, language="auto")
                 self.doCleanups()
 
     def test_missing_or_invalid_configuration_does_not_make_requests(self):
         for overrides in (
-            {"EXTRACTION_API_KEY": ""},
+            {"EXTRACTION_MODEL": ""},
             {"EXTRACTION_PROVIDER": "unknown"},
             {"EXTRACTION_BASE_URL": "file:///tmp/model"},
             {"EXTRACTION_BASE_URL": "https://user:secret@example.com/v1"},
@@ -272,21 +276,21 @@ class ProviderContractTests(ProviderHTTPMixin, SimpleTestCase):
             {"EXTRACTION_MAX_COMPLETION_TOKENS": 0},
         ):
             with self.subTest(overrides=overrides), override_settings(**overrides):
-                self.mock_http([])
+                self.mock_sdk([])
                 with self.assertRaises(PipelineNotConfigured):
-                    OpenAICompatiblePipeline().structure("Synthetic transcript", FORM)
+                    LiteLLMPipeline().structure("Synthetic transcript", FORM)
                 self.assertEqual(self.requests, [])
                 self.doCleanups()
 
     @override_settings(EXTRACTION_RESPONSE_FORMAT="json_object")
     def test_json_mode_and_note_prompt(self):
-        self.mock_http([completion({"note": "Synthetic note"})])
-        result = OpenAICompatiblePipeline().structure(
+        self.mock_sdk([completion({"note": "Synthetic note"})])
+        result = LiteLLMPipeline().structure(
             "Synthetic transcript",
             {"type": "note", "template_ref": "Use SOAP headings"},
         )
         self.assertTrue(result.valid)
-        body = json.loads(self.requests[0].content)
+        body = self.requests[0]
         self.assertEqual(body["response_format"], {"type": "json_object"})
         self.assertIn("Use SOAP headings", body["messages"][1]["content"])
         self.assertIn('"schema"', body["messages"][2]["content"])
@@ -396,11 +400,15 @@ class SchemaTests(SimpleTestCase):
 
 
 @override_settings(
-    SCRIBE_PIPELINE_BACKEND="scribe.sessions.pipeline.OpenAICompatiblePipeline",
+    SCRIBE_PIPELINE_BACKEND="scribe.sessions.pipeline.LiteLLMPipeline",
+    STT_PROVIDER="openai",
+    STT_MODEL="whisper-1",
+    EXTRACTION_PROVIDER="openai",
+    EXTRACTION_MODEL="gpt-4o-mini",
     STT_API_KEY="test-stt-key",
     EXTRACTION_API_KEY="test-extraction-key",
 )
-class ProviderWorkerTests(ProviderHTTPMixin, TestCase):
+class ProviderWorkerTests(ProviderSDKMixin, TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -423,7 +431,7 @@ class ProviderWorkerTests(ProviderHTTPMixin, TestCase):
         commit_session(self.session.pk)
 
     def test_worker_persists_transcript_partial_result_and_recommit(self):
-        self.mock_http(
+        self.mock_sdk(
             [
                 {"text": "Synthetic transcript", "language": "en"},
                 completion({"days": -1}),
@@ -446,18 +454,17 @@ class ProviderWorkerTests(ProviderHTTPMixin, TestCase):
         self.assertEqual(self.session.status, "completed")
         self.assertEqual(len(self.requests), 5)
         self.assertEqual(
-            sum(
-                request.url.path.endswith("/audio/transcriptions")
-                for request in self.requests
-            ),
+            sum("file" in request for request in self.requests),
             1,
         )
 
     def test_provider_errors_are_sanitized_and_outputs_are_isolated(self):
-        self.mock_http(
+        self.mock_sdk(
             [
                 {"text": "Synthetic transcript", "language": "en"},
-                httpx.Response(500, text="PRIVATE provider payload"),
+                litellm.InternalServerError(
+                    "PRIVATE provider payload", "openai", "test"
+                ),
                 completion({"note": "Synthetic note"}),
             ]
         )
@@ -474,9 +481,9 @@ class ProviderWorkerTests(ProviderHTTPMixin, TestCase):
             "PRIVATE", str(list(self.session.outputs.values_list("errors", flat=True)))
         )
 
-    @override_settings(STT_API_KEY="")
-    def test_missing_stt_key_finishes_explicitly_without_network(self):
-        self.mock_http([])
+    @override_settings(STT_MODEL="")
+    def test_missing_stt_model_finishes_explicitly_without_network(self):
+        self.mock_sdk([])
         process_run(self.session.runs.get().pk)
         self.session.refresh_from_db()
         self.assertEqual(self.session.status, "failed")
@@ -485,21 +492,148 @@ class ProviderWorkerTests(ProviderHTTPMixin, TestCase):
 
 
 @override_settings(
+    STT_PROVIDER="openai",
+    STT_MODEL="whisper-1",
     STT_API_KEY="test-stt-key",
     EXTRACTION_API_KEY="test-extraction-key",
 )
 class PipelineTests(SimpleTestCase):
-    @patch("scribe.sessions.pipeline.httpx.Client")
+    @patch("scribe.sessions.pipeline.litellm.transcription")
     def test_transcription_uses_configured_model_and_original_bytes(self, client):
-        response = client.return_value.__enter__.return_value.post.return_value
-        response.json.return_value = {"text": "Synthetic cough.", "language": "en"}
+        client.return_value = litellm.TranscriptionResponse(text="Synthetic cough.")
         audio = BytesIO(b"original audio bytes")
         audio.name = "test.wav"
 
-        result = OpenAICompatiblePipeline().transcribe(audio, language="auto")
+        result = LiteLLMPipeline().transcribe(audio, language="auto")
 
         self.assertEqual(result.text, "Synthetic cough.")
-        request = client.return_value.__enter__.return_value.post.call_args
-        self.assertEqual(request.kwargs["data"]["model"], "whisper-large-v3")
-        self.assertNotIn("language", request.kwargs["data"])
-        self.assertIs(request.kwargs["files"]["file"][1], audio)
+        request = client.call_args
+        self.assertEqual(request.kwargs["model"], "whisper-1")
+        self.assertNotIn("language", request.kwargs)
+        self.assertIs(request.kwargs["file"][1], audio)
+
+    @override_settings(
+        STT_PROVIDER="", STT_MODEL="deepgram/nova-3", STT_API_KEY="", STT_BASE_URL=""
+    )
+    @patch("scribe.sessions.pipeline.litellm.transcription")
+    def test_model_prefix_and_native_credentials(self, client):
+        client.return_value = litellm.TranscriptionResponse(text="Synthetic transcript")
+        audio = BytesIO(b"audio")
+        audio.name = "audio.wav"
+        LiteLLMPipeline().transcribe(audio, language=None)
+        options = client.call_args.kwargs
+        self.assertEqual(options["model"], "deepgram/nova-3")
+        for key in ("api_key", "api_base", "custom_llm_provider", "language"):
+            self.assertNotIn(key, options)
+
+
+@override_settings(
+    STT_PROVIDER="openai",
+    STT_MODEL="whisper-1",
+    STT_API_KEY="test-speech",
+    EXTRACTION_PROVIDER="openai",
+    EXTRACTION_MODEL="gpt-4o-mini",
+    EXTRACTION_API_KEY="test-extract",
+)
+class LiteLLMWireTests(SimpleTestCase):
+    def setUp(self):
+        self.requests = []
+        self.responses = []
+        requests, responses = self.requests, self.responses
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                requests.append((self.path, dict(self.headers), body))
+                status, payload = responses.pop(0) if responses else (500, {})
+                encoded = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        base_url = f"http://127.0.0.1:{server.server_port}/v1"
+        override = override_settings(
+            STT_BASE_URL=base_url, EXTRACTION_BASE_URL=base_url
+        )
+        override.enable()
+        self.addCleanup(override.disable)
+
+    def test_actual_sdk_transcription_and_extraction(self):
+        self.responses.extend(
+            [(200, {"text": "Synthetic cough"}), (200, completion({"note": "Cough"}))]
+        )
+        audio = BytesIO(b"original audio bytes")
+        audio.name = "original.wav"
+        pipeline = LiteLLMPipeline()
+        self.assertEqual(
+            pipeline.transcribe(audio, language="en").text, "Synthetic cough"
+        )
+        self.assertEqual(
+            pipeline.structure("Synthetic cough", {"type": "note"}).data,
+            {"note": "Cough"},
+        )
+        speech, extraction = self.requests
+        self.assertEqual(speech[0], "/v1/audio/transcriptions")
+        self.assertEqual(speech[1]["Authorization"], "Bearer test-speech")
+        self.assertIn(b"original audio bytes", speech[2])
+        self.assertEqual(extraction[0], "/v1/chat/completions")
+        self.assertEqual(extraction[1]["Authorization"], "Bearer test-extract")
+        self.assertEqual(
+            json.loads(extraction[2])["response_format"]["type"], "json_schema"
+        )
+
+    def test_actual_sdk_does_not_retry_provider_errors(self):
+        self.responses.append((500, {"error": {"message": "Synthetic failure"}}))
+        with self.assertRaises(litellm.InternalServerError):
+            LiteLLMPipeline().structure("Synthetic transcript", {"type": "note"})
+        self.assertEqual(len(self.requests), 1)
+
+    @override_settings(
+        EXTRACTION_PROVIDER="anthropic",
+        EXTRACTION_MODEL="claude-sonnet-4-5",
+        EXTRACTION_RESPONSE_FORMAT="json_object",
+    )
+    def test_actual_sdk_translates_anthropic_extraction(self):
+        self.responses.append(
+            (
+                200,
+                {
+                    "id": "msg_test",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-5",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": '{"note":"Cough"}'}],
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                },
+            )
+        )
+        with override_settings(
+            EXTRACTION_BASE_URL=settings.EXTRACTION_BASE_URL.removesuffix("/v1")
+        ):
+            result = LiteLLMPipeline().structure("Synthetic cough", {"type": "note"})
+        self.assertEqual(result.data, {"note": "Cough"})
+        self.assertEqual(len(self.requests), 1)
+        path, headers, body = self.requests[0]
+        self.assertEqual(path, "/v1/messages")
+        self.assertEqual(headers["x-api-key"], "test-extract")
+        self.assertEqual(json.loads(body)["model"], "claude-sonnet-4-5")
+
+    def test_actual_sdk_does_not_retry_transcription_errors(self):
+        self.responses.append((500, {"error": {"message": "Synthetic failure"}}))
+        audio = BytesIO(b"audio")
+        audio.name = "audio.wav"
+        with self.assertRaises(openai.InternalServerError):
+            LiteLLMPipeline().transcribe(audio, language=None)
+        self.assertEqual(len(self.requests), 1)

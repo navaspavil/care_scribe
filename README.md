@@ -106,6 +106,108 @@ provider keys into the frontend. Use the sibling Scribe Workbench to create,
 upload, commit, and inspect a synthetic recording. Without keys, startup and
 infrastructure checks work but processing fails explicitly.
 
+### CARE Integration Without care_filly
+
+The CARE frontend plugin can now use Scribe for both session creation/token
+refresh and audio processing. The `care_filly` Python plugin is not required for
+new Scribe sessions. CARE core remains required for login, facility permissions,
+preferences, patient/encounter data, and saving the reviewed form.
+
+The request flow is:
+
+1. The browser sends its existing CARE access token to Scribe's
+   `POST /api/v1/scribe/sessions` route.
+2. Scribe validates that token using CARE core's `users/getcurrentuser/` endpoint
+   and reads the selected facility's permissions. The default required native
+   permission is `can_create_encounter`; configure a different permission if
+   your deployment's policy requires it. This replaces the plugin-only
+   `can_use_filly` gate, not all CARE authorization.
+3. Scribe creates its own session and stores a UUID binding to the CARE instance,
+   user, and facility. The browser receives the existing `session_id`,
+   `scribe_session_id`, `token`, and expiry response fields.
+4. Segment uploads, commit, and polling go directly to Scribe using its scoped
+   token. All APIs use `/api/v1`; no v2 or legacy service-name aliases are exposed. CARE-created
+   sessions serialize output errors as strings for the existing client.
+5. Token refresh at `POST /api/v1/scribe/sessions/{session_id}/token`
+   revalidates the CARE user, ownership, facility permission, account, and expiry.
+   CARE access tokens are forwarded only to the configured CARE origin and are
+   not persisted. No Medispeak/Scribe account key belongs in frontend config.
+
+Backend setup:
+
+- Create a dedicated Account using Django admin or the Django shell and set
+  `CARE_ACCOUNT_ID` to its numeric ID. No account API token is needed.
+- Set `CARE_API_URL` to the trusted CARE core origin. In local macOS Docker,
+  use `http://host.docker.internal:9000` when CARE listens on host port 9000.
+  Use HTTPS for deployed CARE services.
+- Set `CORS_ALLOWED_ORIGINS` to exact frontend origins, comma-separated. There
+  is no wildcard or cookie credential allowance. Add any alternate dev port
+  explicitly; ports and `localhost` versus `127.0.0.1` are distinct origins.
+- Compose also reads optional gitignored `.env.care`, after `.env`. Use
+  `docker compose up -d --build --wait` after configuring it. Native processes
+  must receive these variables separately; `.env.care` is Compose-specific.
+- Missing configuration, inactive accounts, unavailable CARE, invalid identity,
+  or missing permissions fail closed. A deployment is scoped to one CARE
+  instance/account; never let request data choose the trusted CARE URL.
+
+Frontend setup (no changes to CARE host application logic):
+
+- In `care_filly_fe/.env.local`, set `REACT_SCRIBE_API_URL=http://localhost:8001`.
+  This is the origin, not an API path. Rebuild the plugin and run its preview
+  server. Alternatively set runtime plugin config `SCRIBE_API_URL`; runtime
+  config takes precedence and is resolved at call time.
+- If overriding the backend permission, also set the same value using runtime
+  `SCRIBE_REQUIRED_PERMISSION` or `REACT_SCRIBE_REQUIRED_PERMISSION` at build
+  time. This only controls UI visibility; Scribe always enforces its own check.
+- In `care_fe/.env.local`, keep `REACT_CARE_API_URL` pointing to CARE core and
+  set `REACT_ENABLED_APPS="ohcnetwork/care_filly_fe@localhost:10122/assets/remoteEntry.js"`
+  for the local plugin. Preserve other entries if other apps are enabled.
+  Deployed plugin registration likewise needs the full remote-entry URL.
+- Set `SCRIBE_API_URL` or `REACT_SCRIBE_API_URL` explicitly. The plugin no longer
+  falls back to legacy services or `MEDISPEAK_API_URL` configuration.
+
+Required client routes (no trailing slash):
+
+| Method | Path                                                         | Credential          |
+| ------ | ------------------------------------------------------------ | ------------------- |
+| POST   | `/api/v1/scribe/sessions`                                    | CARE access token   |
+| POST   | `/api/v1/scribe/sessions/{session_id}/token`                 | CARE access token   |
+| POST   | `/api/v1/scribe_sessions/{scribe_session_id}/audio/segments` | Scribe scoped token |
+| POST   | `/api/v1/scribe_sessions/{scribe_session_id}/commit`         | Scribe scoped token |
+| GET    | `/api/v1/scribe_sessions/{scribe_session_id}`                | Scribe scoped token |
+| POST   | `/api/v1/scribe_sessions/{scribe_session_id}/retry`          | Scribe scoped token |
+
+`session_id` is the UUID ownership binding used for CARE token refresh;
+`scribe_session_id` is the numeric processing session ID. Account-token creation,
+listing, whole-file/chunk upload, audio status, and history remain available under
+the v1 processing API described below.
+
+Original audio storage remains unchanged. CARE's 32-bit IEEE-float WAV segments
+are decoded with SoundFile and converted to 16-bit PCM only for the derived
+full-recording retry file; uploaded segments are retained byte-for-byte. Invalid
+or non-finite samples fail assembly rather than reaching the provider. For CARE
+sessions only, the legacy `{"scope":"transcription"}` retry body is accepted
+and invokes full-recording processing. The legacy edited-transcript/structuring
+retry action is explicitly rejected with 422; clinical edits are never silently
+discarded. The frontend's existing retry UI is otherwise unchanged.
+
+This is a cutover for new sessions, not a migration of Medispeak audio, tokens,
+history, or `care_filly` database rows. Keep the old service available if old
+sessions must remain accessible. Removing `care_filly` from CARE's plugin
+installation is a deployment operation; this change does not delete its data or
+edit the CARE backend installation.
+
+Verification commands, using synthetic data only:
+
+```sh
+docker compose exec -e EXTRACTION_MAX_COMPLETION_TOKENS=4096 backend python manage.py test --settings=config.settings.test
+node --test scripts/test-care-client.mjs
+```
+
+The client contract test uses the sibling `care_filly_fe` source and its installed
+esbuild dependency. Backend tests mock CARE HTTP responses and model providers;
+a real logged-in workflow requires CARE core and configured provider credentials.
+
 ### Provider And Validation Contract
 
 - STT posts original file bytes to `/audio/transcriptions` using `verbose_json`.
@@ -192,7 +294,7 @@ work. Do not treat this as complete storage parity yet.
 
 ## Session API
 
-All paths below are relative to `/api/v2`, without a trailing slash.
+All paths below are relative to `/api/v1`, without a trailing slash.
 
 | Method | Path                                   | Behavior                                              |
 | ------ | -------------------------------------- | ----------------------------------------------------- |
@@ -271,7 +373,7 @@ its original response without creating another run.
 Live transcription remains segment-based. There is one retry operation:
 
 ```http
-POST /api/v2/scribe_sessions/{id}/retry
+POST /api/v1/scribe_sessions/{id}/retry
 ```
 
 No request body is required (an empty JSON object is also accepted). Source/scope

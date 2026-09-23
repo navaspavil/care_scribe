@@ -9,6 +9,8 @@ x-app: &app
   env_file:
     - path: .env
       required: false
+    - path: .env.care
+      required: false
   environment:
     DJANGO_SETTINGS_MODULE: config.settings.local
     DATABASE_URL: postgresql://scribe:scribe@db:5432/scribe

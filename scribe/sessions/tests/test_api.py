@@ -11,7 +11,7 @@ from rest_framework.test import APIClient
 from scribe.accounts.models import Account, ApiToken
 from scribe.sessions.models import AudioFile, OutboxEvent, Session
 
-ROOT = "/api/v2/scribe_sessions"
+ROOT = "/api/v1/scribe_sessions"
 
 
 class BatchAPITests(TestCase):
