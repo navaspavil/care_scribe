@@ -227,6 +227,75 @@ class AuthenticatedCareBridgeTests(TestCase):
                         browser.get(root).data["language"], session.language
                     )
 
+    @override_settings(
+        STT_TASK="translate",
+        STT_TRANSLATION_PROVIDER="groq",
+        STT_TRANSLATION_MODEL="whisper-large-v3",
+        STT_TRANSLATION_API_KEY="synthetic-key",
+        STT_TRANSLATION_BASE_URL="https://speech.example/v1",
+        STT_TRANSLATION_RESPONSE_FORMAT="json",
+    )
+    def test_english_translation_reaches_extraction_and_full_recording_retry(self):
+        with TemporaryDirectory() as directory, override_settings(MEDIA_ROOT=directory):
+            created = self.create(
+                language=["ml"], fields=[{"key": "symptom", "type": "string"}]
+            )
+            self.assertEqual(created.status_code, 201, created.data)
+            session = Session.objects.get(pk=created.data["medispeak_session_id"])
+            browser = APIClient()
+            browser.credentials(HTTP_AUTHORIZATION=f"Bearer {created.data['token']}")
+            root = f"/api/v1/scribe_sessions/{session.pk}"
+            original = wav_bytes([100, 200, 300, 400])
+            uploaded = browser.post(
+                f"{root}/audio/segments",
+                {
+                    "seq": 0,
+                    "segment": SimpleUploadedFile("0.wav", original, "audio/wav"),
+                },
+                format="multipart",
+            )
+            self.assertEqual(uploaded.status_code, 200, uploaded.data)
+            with (
+                patch("scribe.sessions.pipeline.OpenAI") as sdk,
+                patch(
+                    "scribe.sessions.pipeline.litellm.transcription"
+                ) as transcription,
+                patch(
+                    "scribe.sessions.pipeline.LiteLLMPipeline.structure",
+                    return_value=OutputResult({"symptom": "Cough for three days"}),
+                ) as extraction,
+            ):
+                translation = (
+                    sdk.return_value.__enter__.return_value.audio.translations.create
+                )
+                translation.return_value = {"text": "Cough for three days."}
+                process_segment(session.audio_segments.get().pk)
+                self.assertEqual(browser.post(f"{root}/commit").status_code, 202)
+                process_run(session.runs.get().pk)
+                self.assertEqual(translation.call_count, 1)
+                self.assertEqual(
+                    browser.post(
+                        f"{root}/retry", {"scope": "transcription"}, format="json"
+                    ).status_code,
+                    202,
+                )
+                process_run(session.runs.latest("number").pk)
+                self.assertEqual(translation.call_count, 2)
+                transcription.assert_not_called()
+                self.assertEqual(extraction.call_count, 2)
+                for call in extraction.call_args_list:
+                    self.assertEqual(call.args[0], "Cough for three days.")
+                for call in translation.call_args_list:
+                    self.assertNotIn("language", call.kwargs)
+            session.refresh_from_db()
+            self.assertEqual(session.status, "completed")
+            self.assertEqual(session.language, "ml")
+            self.assertEqual(session.transcript.language, "en")
+            self.assertEqual(session.transcript.text, "Cough for three days.")
+            self.assertEqual(browser.get(root).data["transcript"]["language"], "en")
+            with session.audio_segments.get().data.open("rb") as source:
+                self.assertEqual(source.read(), original)
+
     def test_care_results_keep_client_error_strings(self):
         created = self.create().data
         session = Session.objects.get(pk=created["medispeak_session_id"])

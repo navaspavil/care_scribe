@@ -5,4 +5,7 @@ PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
 STT_API_KEY = ""
 EXTRACTION_API_KEY = ""
 STT_MODEL = ""
+STT_TASK = "transcribe"
+STT_TRANSLATION_MODEL = ""
+STT_TRANSLATION_API_KEY = ""
 EXTRACTION_MODEL = ""

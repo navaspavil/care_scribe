@@ -63,12 +63,20 @@ class SessionAPITests(TestCase):
         self.assertEqual(attachment.content_type, "audio/wav")
         with attachment.data.open("rb") as stored:
             self.assertEqual(stored.read(), b"synthetic-audio")
-        response = self.client.post(f"{ROOT}/{session_id}/commit")
+        response = self.client.post(
+            f"{ROOT}/{session_id}/commit", HTTP_IDEMPOTENCY_KEY="browser"
+        )
         self.assertEqual(response.status_code, 202, response.data)
         self.assertEqual(response.data["status"], "processing")
         self.assertEqual(OutboxEvent.objects.count(), 1)
         self.assertEqual(
             self.client.post(f"{ROOT}/{session_id}/commit").status_code, 409
+        )
+        self.assertEqual(
+            self.client.post(
+                f"{ROOT}/{session_id}/commit", HTTP_IDEMPOTENCY_KEY="browser"
+            ).status_code,
+            409,
         )
         self.assertEqual(self.upload(session_id).status_code, 409)
 
@@ -145,17 +153,6 @@ class SessionAPITests(TestCase):
         response = self.client.get(f"{ROOT}/{session_id}")
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.content, b"")
-
-    def test_browser_upload_commit_and_no_idempotency_replay(self):
-        session_id = self.create()
-        self.assertEqual(self.upload(session_id).status_code, 200)
-        url = f"{ROOT}/{session_id}/commit"
-        self.assertEqual(
-            self.client.post(url, HTTP_IDEMPOTENCY_KEY="browser").status_code, 202
-        )
-        self.assertEqual(
-            self.client.post(url, HTTP_IDEMPOTENCY_KEY="browser").status_code, 409
-        )
 
     def test_upload_transaction_failure_removes_blob(self):
         session_id = self.create()

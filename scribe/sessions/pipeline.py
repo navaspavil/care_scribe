@@ -5,6 +5,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from django.conf import settings
+from openai import OpenAI
 
 from scribe.sessions.schema import build_schemas, parse_json, validate_output
 
@@ -89,14 +90,24 @@ class LiteLLMPipeline:
         return options
 
     def transcribe(self, audio, *, language):
-        options = self.configuration("STT")
-        mode = settings.STT_RESPONSE_FORMAT
-        if mode not in {"json", "verbose_json"}:
+        task = settings.STT_TASK
+        stage = "STT_TRANSLATION" if task == "translate" else "STT"
+        options = self.configuration(stage)
+        mode = getattr(settings, f"{stage}_RESPONSE_FORMAT")
+        if mode not in {"json", "verbose_json"} or task not in {
+            "transcribe",
+            "translate",
+        }:
             raise PipelineNotConfigured()
         options["response_format"] = mode
-        if language and language.lower() != "auto":
-            options["language"] = language
-        response = litellm.transcription(file=(Path(audio.name).name, audio), **options)
+        if task == "translate":
+            response = self.translate(audio, options)
+        else:
+            if language and language.lower() != "auto":
+                options["language"] = language
+            response = litellm.transcription(
+                file=(Path(audio.name).name, audio), **options
+            )
         payload = response.model_dump() if hasattr(response, "model_dump") else response
         if not isinstance(payload, dict):
             raise ProviderResponseError()
@@ -105,7 +116,41 @@ class LiteLLMPipeline:
             raise ProviderResponseError()
         if detected is not None and not isinstance(detected, str):
             raise ProviderResponseError()
-        return TranscriptResult(text, detected)
+        return TranscriptResult(text, "en" if task == "translate" else detected)
+
+    def translate(self, audio, options):
+        model = options["model"]
+        provider = options.get("custom_llm_provider", "")
+        if not provider:
+            provider, separator, model = model.partition("/")
+            if not separator:
+                provider, model = "openai", provider
+        elif model.startswith(f"{provider}/"):
+            model = model[len(provider) + 1 :]
+        base_url = options.get("api_base")
+        if (
+            provider not in {"openai", "groq"}
+            or options.get("api_version")
+            or not model
+            or not base_url
+        ):
+            raise PipelineNotConfigured()
+        api_key = options.get("api_key") or os.environ.get(
+            f"{provider.upper()}_API_KEY"
+        )
+        if not api_key:
+            raise PipelineNotConfigured()
+        with OpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            timeout=options["timeout"],
+            max_retries=0,
+        ) as client:
+            return client.audio.translations.create(
+                file=(Path(audio.name).name, audio),
+                model=model,
+                response_format=options["response_format"],
+            )
 
     def complete(self, messages, schema):
         options = self.configuration("EXTRACTION")

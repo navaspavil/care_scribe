@@ -145,7 +145,9 @@ class ProcessingTests(TestCase):
         STT_MODEL="",
     )
     def test_unconfigured_provider_fails_explicitly_without_transcript(self):
-        process_run(self.run.pk)
+        with patch("scribe.sessions.pipeline.litellm.transcription") as transcription:
+            process_run(self.run.pk)
+        transcription.assert_not_called()
         self.session.refresh_from_db()
         self.run.refresh_from_db()
         self.assertEqual(self.session.status, "failed")

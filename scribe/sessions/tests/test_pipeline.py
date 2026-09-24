@@ -157,6 +157,7 @@ class ProviderContractTests(ProviderSDKMixin, SimpleTestCase):
         speech, extraction = self.requests
         self.assertEqual(speech["api_base"], "https://speech.example/v1")
         self.assertEqual(speech["api_key"], "test-stt-key")
+        self.assertIs(speech["file"][1], audio)
         self.assertEqual(speech["file"][1].getvalue(), b"unchanged bytes")
         self.assertEqual(speech["model"], "configured-whisper")
         self.assertEqual(speech["language"], "ml")
@@ -482,15 +483,6 @@ class ProviderWorkerTests(ProviderSDKMixin, TestCase):
             "PRIVATE", str(list(self.session.outputs.values_list("errors", flat=True)))
         )
 
-    @override_settings(STT_MODEL="")
-    def test_missing_stt_model_finishes_explicitly_without_network(self):
-        self.mock_sdk([])
-        process_run(self.session.runs.get().pk)
-        self.session.refresh_from_db()
-        self.assertEqual(self.session.status, "failed")
-        self.assertEqual(self.session.runs.get().error_code, "pipeline_not_configured")
-        self.assertEqual(self.requests, [])
-
 
 @override_settings(
     STT_PROVIDER="openai",
@@ -499,20 +491,6 @@ class ProviderWorkerTests(ProviderSDKMixin, TestCase):
     EXTRACTION_API_KEY="test-extraction-key",
 )
 class PipelineTests(SimpleTestCase):
-    @patch("scribe.sessions.pipeline.litellm.transcription")
-    def test_transcription_uses_configured_model_and_original_bytes(self, client):
-        client.return_value = litellm.TranscriptionResponse(text="Synthetic cough.")
-        audio = BytesIO(b"original audio bytes")
-        audio.name = "test.wav"
-
-        result = LiteLLMPipeline().transcribe(audio, language="auto")
-
-        self.assertEqual(result.text, "Synthetic cough.")
-        request = client.call_args
-        self.assertEqual(request.kwargs["model"], "whisper-1")
-        self.assertNotIn("language", request.kwargs)
-        self.assertIs(request.kwargs["file"][1], audio)
-
     @override_settings(
         STT_PROVIDER="", STT_MODEL="deepgram/nova-3", STT_API_KEY="", STT_BASE_URL=""
     )
@@ -532,6 +510,11 @@ class PipelineTests(SimpleTestCase):
     STT_PROVIDER="openai",
     STT_MODEL="whisper-1",
     STT_API_KEY="test-speech",
+    STT_TRANSLATION_PROVIDER="groq",
+    STT_TRANSLATION_MODEL="whisper-large-v3",
+    STT_TRANSLATION_API_KEY="test-translation",
+    STT_TRANSLATION_RESPONSE_FORMAT="json",
+    STT_TRANSLATION_TIMEOUT_SECONDS=37,
     EXTRACTION_PROVIDER="openai",
     EXTRACTION_MODEL="gpt-4o-mini",
     EXTRACTION_API_KEY="test-extract",
@@ -565,12 +548,23 @@ class LiteLLMWireTests(SimpleTestCase):
         self.addCleanup(server.shutdown)
         base_url = f"http://127.0.0.1:{server.server_port}/v1"
         override = override_settings(
-            STT_BASE_URL=base_url, EXTRACTION_BASE_URL=base_url
+            STT_BASE_URL=base_url,
+            STT_TRANSLATION_BASE_URL=f"{base_url}/translation/",
+            EXTRACTION_BASE_URL=base_url,
         )
         override.enable()
         self.addCleanup(override.disable)
 
-    def test_actual_sdk_transcription_and_extraction(self):
+    @override_settings(
+        STT_TASK="transcribe",
+        STT_TRANSLATION_PROVIDER="invalid",
+        STT_TRANSLATION_MODEL="",
+        STT_TRANSLATION_API_KEY="wrong-key",
+        STT_TRANSLATION_TIMEOUT_SECONDS=0,
+        STT_TRANSLATION_RESPONSE_FORMAT="invalid",
+        STT_TRANSLATION_BASE_URL="invalid-url",
+    )
+    def test_actual_sdk_transcription_and_extraction_ignore_translation_config(self):
         self.responses.extend(
             [(200, {"text": "Synthetic cough"}), (200, completion({"note": "Cough"}))]
         )
@@ -587,12 +581,142 @@ class LiteLLMWireTests(SimpleTestCase):
         speech, extraction = self.requests
         self.assertEqual(speech[0], "/v1/audio/transcriptions")
         self.assertEqual(speech[1]["Authorization"], "Bearer test-speech")
+        self.assertIn(b"whisper-1", speech[2])
         self.assertIn(b"original audio bytes", speech[2])
         self.assertEqual(extraction[0], "/v1/chat/completions")
         self.assertEqual(extraction[1]["Authorization"], "Bearer test-extract")
         self.assertEqual(
             json.loads(extraction[2])["response_format"]["type"], "json_schema"
         )
+
+    @override_settings(STT_TASK="translate")
+    def test_translation_uses_english_endpoint_and_original_audio(self):
+        for provider, model in [("groq", "whisper-large-v3"), ("openai", "whisper-1")]:
+            for language in [None, "auto", "ml", "hi", "en"]:
+                with (
+                    self.subTest(provider=provider, language=language),
+                    override_settings(
+                        STT_TRANSLATION_PROVIDER=provider,
+                        STT_TRANSLATION_MODEL=model,
+                    ),
+                ):
+                    self.responses.append((200, {"text": "Cough for three days."}))
+                    audio = BytesIO(b"original multilingual audio")
+                    audio.name = "original.wav"
+                    result = LiteLLMPipeline().transcribe(audio, language=language)
+                    self.assertEqual(result.text, "Cough for three days.")
+                    self.assertEqual(result.language, "en")
+                    path, headers, body = self.requests[-1]
+                    self.assertEqual(path, "/v1/translation/audio/translations")
+                    self.assertEqual(
+                        headers["Authorization"], "Bearer test-translation"
+                    )
+                    self.assertIn(b"original multilingual audio", body)
+                    self.assertIn(model.encode(), body)
+                    self.assertNotIn(b'name="language"', body)
+
+    @override_settings(
+        STT_TASK="translate",
+        STT_TRANSLATION_PROVIDER="",
+        STT_TRANSLATION_MODEL="groq/whisper-large-v3",
+        STT_TRANSLATION_API_KEY="",
+        STT_TRANSLATION_RESPONSE_FORMAT="verbose_json",
+    )
+    def test_translation_model_prefix_and_native_credentials(self):
+        self.responses.append((200, {"text": "No fever.", "language": "hindi"}))
+        with patch.dict(os.environ, {"GROQ_API_KEY": "synthetic-groq-key"}):
+            audio = BytesIO(b"audio")
+            audio.name = "audio.wav"
+            result = LiteLLMPipeline().transcribe(audio, language="hi")
+        self.assertEqual(result.language, "en")
+        _, headers, body = self.requests[0]
+        self.assertEqual(headers["Authorization"], "Bearer synthetic-groq-key")
+        self.assertIn(b"whisper-large-v3", body)
+        self.assertNotIn(b"groq/whisper-large-v3", body)
+        self.assertIn(b"verbose_json", body)
+
+    @override_settings(STT_TASK="translate")
+    def test_translation_does_not_retry_provider_errors(self):
+        self.responses.append((500, {"error": {"message": "Synthetic failure"}}))
+        audio = BytesIO(b"audio")
+        audio.name = "audio.wav"
+        with self.assertRaises(openai.InternalServerError):
+            LiteLLMPipeline().transcribe(audio, language="ml")
+        self.assertEqual(len(self.requests), 1)
+
+    @override_settings(STT_TASK="translate")
+    def test_translation_rejects_empty_results(self):
+        self.responses.append((200, {"text": " "}))
+        audio = BytesIO(b"audio")
+        audio.name = "audio.wav"
+        with self.assertRaises(ProviderResponseError):
+            LiteLLMPipeline().transcribe(audio, language="ml")
+
+    def test_translation_rejects_unsupported_configuration_without_request(self):
+        for overrides in [
+            {"STT_TASK": "invalid"},
+            {"STT_TASK": "translate", "STT_TRANSLATION_PROVIDER": "bedrock"},
+            {"STT_TASK": "translate", "STT_TRANSLATION_API_VERSION": "2024-01-01"},
+            {"STT_TASK": "translate", "STT_TRANSLATION_API_KEY": ""},
+            {"STT_TASK": "translate", "STT_TRANSLATION_MODEL": ""},
+            {"STT_TASK": "translate", "STT_TRANSLATION_TIMEOUT_SECONDS": 0},
+            {"STT_TASK": "translate", "STT_TRANSLATION_RESPONSE_FORMAT": "invalid"},
+            {"STT_TASK": "translate", "STT_TRANSLATION_BASE_URL": ""},
+            {
+                "STT_TASK": "translate",
+                "STT_TRANSLATION_BASE_URL": "ftp://speech.example",
+            },
+            {
+                "STT_TASK": "translate",
+                "STT_TRANSLATION_BASE_URL": "https://user:secret@speech.example",
+            },
+            {
+                "STT_TASK": "translate",
+                "STT_TRANSLATION_BASE_URL": "https://speech.example?key=secret",
+            },
+        ]:
+            with (
+                self.subTest(overrides=overrides),
+                override_settings(**overrides),
+                patch.dict(os.environ, {}, clear=True),
+            ):
+                audio = BytesIO(b"audio")
+                audio.name = "audio.wav"
+                with self.assertRaises(PipelineNotConfigured):
+                    LiteLLMPipeline().transcribe(audio, language="ml")
+        self.assertEqual(self.requests, [])
+
+    @override_settings(STT_TASK="translate")
+    def test_translation_configuration_is_independent(self):
+        with (
+            override_settings(
+                STT_PROVIDER="invalid",
+                STT_MODEL="",
+                STT_API_KEY="wrong-key",
+                STT_TIMEOUT_SECONDS=0,
+                STT_RESPONSE_FORMAT="invalid",
+                STT_API_VERSION="unused",
+                STT_BASE_URL="invalid-url",
+            ),
+            patch("scribe.sessions.pipeline.OpenAI") as sdk,
+        ):
+            sdk.return_value.__enter__.return_value.audio.translations.create.return_value = {
+                "text": "English translation"
+            }
+            audio = BytesIO(b"audio")
+            audio.name = "audio.wav"
+            self.assertEqual(
+                LiteLLMPipeline().transcribe(audio, language="ml").language, "en"
+            )
+            self.assertEqual(sdk.call_args.kwargs["api_key"], "test-translation")
+            self.assertEqual(
+                sdk.call_args.kwargs["base_url"],
+                settings.STT_TRANSLATION_BASE_URL.rstrip("/"),
+            )
+            self.assertEqual(sdk.call_args.kwargs["timeout"], 37)
+            request = sdk.return_value.__enter__.return_value.audio.translations.create.call_args
+            self.assertEqual(request.kwargs["model"], "whisper-large-v3")
+            self.assertEqual(request.kwargs["response_format"], "json")
 
     def test_actual_sdk_does_not_retry_provider_errors(self):
         self.responses.append((500, {"error": {"message": "Synthetic failure"}}))
