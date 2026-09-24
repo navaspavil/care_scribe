@@ -15,6 +15,8 @@ from scribe.sessions.models import CareSession, Session, Transcript
 from scribe.sessions.pipeline import OutputResult
 from scribe.sessions.processing import process_run
 from scribe.sessions.services import store_part
+from scribe.sessions.streaming import process_segment
+from scribe.sessions.tests.test_full_recording import wav_bytes
 
 ROOT = "/api/v1/scribe/sessions"
 
@@ -161,6 +163,69 @@ class AuthenticatedCareBridgeTests(TestCase):
         self.assertEqual(
             browser.get(f"/api/v1/scribe_sessions/{other.pk}").status_code, 404
         )
+
+    @override_settings(
+        STT_PROVIDER="openai", STT_MODEL="whisper-1", STT_RESPONSE_FORMAT="json"
+    )
+    def test_frontend_language_reaches_segments_and_full_recording_retries(self):
+        cases = (
+            ({}, None),
+            ({"language": None}, None),
+            ({"language": []}, None),
+            ({"language": ["auto"]}, None),
+            ({"language": ["ml"]}, "ml"),
+            ({"language": ["hi"]}, "hi"),
+            ({"language": ["ta", "en"]}, "ta"),
+        )
+        with TemporaryDirectory() as directory, override_settings(MEDIA_ROOT=directory):
+            for payload, expected in cases:
+                with self.subTest(payload=payload):
+                    created = self.create(**payload)
+                    self.assertEqual(created.status_code, 201, created.data)
+                    session = Session.objects.get(
+                        pk=created.data["medispeak_session_id"]
+                    )
+                    browser = APIClient()
+                    browser.credentials(
+                        HTTP_AUTHORIZATION=f"Bearer {created.data['token']}"
+                    )
+                    root = f"/api/v1/scribe_sessions/{session.pk}"
+                    audio = wav_bytes([100, 200, 300, 400])
+                    uploaded = browser.post(
+                        f"{root}/audio/segments",
+                        {
+                            "seq": 0,
+                            "segment": SimpleUploadedFile("0.wav", audio, "audio/wav"),
+                        },
+                        format="multipart",
+                    )
+                    self.assertEqual(uploaded.status_code, 200, uploaded.data)
+                    with patch(
+                        "scribe.sessions.pipeline.litellm.transcription",
+                        return_value={"text": "Synthetic transcript", "language": "en"},
+                    ) as transcription:
+                        process_segment(session.audio_segments.get().pk)
+                        self.assertEqual(
+                            browser.post(f"{root}/commit").status_code, 202
+                        )
+                        process_run(session.runs.get().pk)
+                        self.assertEqual(transcription.call_count, 1)
+                        retried = browser.post(
+                            f"{root}/retry", {"scope": "transcription"}, format="json"
+                        )
+                        self.assertEqual(retried.status_code, 202, retried.data)
+                        process_run(session.runs.latest("number").pk)
+                        self.assertEqual(transcription.call_count, 2)
+                        for call in transcription.call_args_list:
+                            if expected is None:
+                                self.assertNotIn("language", call.kwargs)
+                            else:
+                                self.assertEqual(call.kwargs["language"], expected)
+                    session.refresh_from_db()
+                    self.assertEqual(session.status, "completed")
+                    self.assertEqual(
+                        browser.get(root).data["language"], session.language
+                    )
 
     def test_care_results_keep_client_error_strings(self):
         created = self.create().data

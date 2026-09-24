@@ -1,4 +1,5 @@
 import json
+import os
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
@@ -629,6 +630,142 @@ class LiteLLMWireTests(SimpleTestCase):
         self.assertEqual(path, "/v1/messages")
         self.assertEqual(headers["x-api-key"], "test-extract")
         self.assertEqual(json.loads(body)["model"], "claude-sonnet-4-5")
+
+    @override_settings(
+        EXTRACTION_PROVIDER="bedrock",
+        EXTRACTION_MODEL="anthropic.claude-3-5-sonnet-20240620-v1:0",
+        EXTRACTION_API_KEY="",
+        EXTRACTION_API_VERSION="",
+        EXTRACTION_RESPONSE_FORMAT="json_schema",
+    )
+    def test_actual_sdk_bedrock_structured_extraction_with_aws_credentials(self):
+        self.responses.append(
+            (
+                200,
+                {
+                    "output": {
+                        "message": {
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "toolUse": {
+                                        "toolUseId": "synthetic-tool-use",
+                                        "name": "json_tool_call",
+                                        "input": {"note": "Cough"},
+                                    }
+                                }
+                            ],
+                        }
+                    },
+                    "stopReason": "tool_use",
+                    "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+                    "metrics": {"latencyMs": 1},
+                },
+            )
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "AWS_ACCESS_KEY_ID": "synthetic-access-key",
+                "AWS_SECRET_ACCESS_KEY": "synthetic-secret-key",
+                "AWS_SESSION_TOKEN": "synthetic-session-token",
+                "AWS_REGION_NAME": "us-east-1",
+                "AWS_BEARER_TOKEN_BEDROCK": "",
+                "AWS_EC2_METADATA_DISABLED": "true",
+            },
+            clear=True,
+        ):
+            result = LiteLLMPipeline().structure("Synthetic cough", {"type": "note"})
+        self.assertEqual(result.data, {"note": "Cough"})
+        self.assertEqual(len(self.requests), 1)
+        path, headers, body = self.requests[0]
+        self.assertIn("/model/anthropic.claude-3-5-sonnet-20240620-v1", path)
+        self.assertTrue(path.endswith("/converse"))
+        headers = {key.lower(): value for key, value in headers.items()}
+        self.assertIn("AWS4-HMAC-SHA256", headers["authorization"])
+        self.assertIn("/us-east-1/bedrock/aws4_request", headers["authorization"])
+        self.assertEqual(headers["x-amz-security-token"], "synthetic-session-token")
+        payload = json.loads(body)
+        self.assertIn("Synthetic cough", json.dumps(payload["messages"]))
+        tool = payload["toolConfig"]["tools"][0]["toolSpec"]
+        self.assertEqual(tool["name"], "json_tool_call")
+        self.assertEqual(
+            tool["inputSchema"]["json"], build_schemas({"type": "note"})[0]
+        )
+
+    @override_settings(
+        EXTRACTION_PROVIDER="",
+        EXTRACTION_MODEL="bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0",
+        EXTRACTION_API_KEY="",
+        EXTRACTION_API_VERSION="",
+        EXTRACTION_RESPONSE_FORMAT="json_schema",
+    )
+    def test_actual_sdk_bedrock_prefixed_model_and_bearer_key(self):
+        for api_key in ("", "synthetic-stage-bedrock-key"):
+            with self.subTest(stage_api_key=bool(api_key)):
+                self.responses.append(
+                    (
+                        200,
+                        {
+                            "output": {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [{"text": '{"note":"Cough"}'}],
+                                }
+                            },
+                            "stopReason": "end_turn",
+                            "usage": {
+                                "inputTokens": 10,
+                                "outputTokens": 5,
+                                "totalTokens": 15,
+                            },
+                            "metrics": {"latencyMs": 1},
+                        },
+                    )
+                )
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "AWS_REGION_NAME": "us-west-2",
+                            "AWS_BEARER_TOKEN_BEDROCK": "synthetic-bedrock-key",
+                            "AWS_EC2_METADATA_DISABLED": "true",
+                        },
+                        clear=True,
+                    ),
+                    override_settings(EXTRACTION_API_KEY=api_key),
+                ):
+                    result = LiteLLMPipeline().structure(
+                        "Synthetic cough", {"type": "note"}
+                    )
+                self.assertEqual(result.data, {"note": "Cough"})
+                path, headers, body = self.requests[-1]
+                self.assertTrue(path.endswith("/converse"))
+                headers = {key.lower(): value for key, value in headers.items()}
+                self.assertEqual(
+                    headers["authorization"],
+                    f"Bearer {api_key or 'synthetic-bedrock-key'}",
+                )
+                self.assertNotIn("x-amz-security-token", headers)
+                self.assertIn(
+                    "Synthetic cough", json.dumps(json.loads(body)["messages"])
+                )
+        self.assertEqual(len(self.requests), 2)
+
+    @override_settings(
+        EXTRACTION_PROVIDER="bedrock",
+        EXTRACTION_MODEL="anthropic.claude-3-5-sonnet-20240620-v1:0",
+        EXTRACTION_API_KEY="synthetic-bedrock-key",
+        EXTRACTION_API_VERSION="",
+    )
+    def test_actual_sdk_bedrock_does_not_retry_provider_errors(self):
+        self.responses.append((500, {"message": "Synthetic failure"}))
+        with (
+            patch.dict(os.environ, {"AWS_REGION_NAME": "us-east-1"}),
+            self.assertRaises(litellm.ServiceUnavailableError),
+        ):
+            LiteLLMPipeline().structure("Synthetic transcript", {"type": "note"})
+        self.assertEqual(len(self.requests), 1)
 
     def test_actual_sdk_does_not_retry_transcription_errors(self):
         self.responses.append((500, {"error": {"message": "Synthetic failure"}}))
