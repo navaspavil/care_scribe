@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from unittest.mock import patch
 
+import httpx
 import litellm
 import openai
 from django.conf import settings
@@ -550,6 +551,7 @@ class LiteLLMWireTests(SimpleTestCase):
         override = override_settings(
             STT_BASE_URL=base_url,
             STT_TRANSLATION_BASE_URL=f"{base_url}/translation/",
+            STT_SEGMENT_BASE_URL=f"{base_url}/sarvam/",
             EXTRACTION_BASE_URL=base_url,
         )
         override.enable()
@@ -717,6 +719,119 @@ class LiteLLMWireTests(SimpleTestCase):
             request = sdk.return_value.__enter__.return_value.audio.translations.create.call_args
             self.assertEqual(request.kwargs["model"], "whisper-large-v3")
             self.assertEqual(request.kwargs["response_format"], "json")
+
+    @override_settings(
+        STT_SEGMENT_PROVIDER="sarvam",
+        STT_SEGMENT_MODEL="saaras:v4",
+        STT_SEGMENT_API_KEY="test-sarvam",
+        STT_SEGMENT_TIMEOUT_SECONDS=30,
+    )
+    def test_sarvam_segment_stage_transcribes_and_translates(self):
+        for task, language, code, expected in [
+            ("transcribe", "ml", b"ml-IN", "ml-IN"),
+            ("transcribe", None, b"unknown", "ml-IN"),
+            ("transcribe", "auto", b"unknown", "ml-IN"),
+            ("translate", "ml-IN", b"ml-IN", "en"),
+            ("translate", "hi", b"hi-IN", "en"),
+        ]:
+            with (
+                self.subTest(task=task, language=language),
+                override_settings(STT_TASK=task),
+            ):
+                self.responses.append(
+                    (
+                        200,
+                        {
+                            "transcript": "Cough for three days.",
+                            "language_code": "ml-IN",
+                        },
+                    )
+                )
+                audio = BytesIO(b"segment audio")
+                audio.name = "0.wav"
+                result = LiteLLMPipeline().transcribe(
+                    audio, language=language, segment=True
+                )
+                self.assertEqual(result.text, "Cough for three days.")
+                self.assertEqual(result.language, expected)
+                path, headers, body = self.requests[-1]
+                self.assertEqual(path, "/v1/sarvam/speech-to-text")
+                self.assertEqual(headers["api-subscription-key"], "test-sarvam")
+                self.assertNotIn("Authorization", headers)
+                self.assertIn(b"segment audio", body)
+                self.assertIn(b"saaras:v4", body)
+                self.assertIn(task.encode(), body)
+                self.assertIn(code, body)
+
+    @override_settings(
+        STT_SEGMENT_PROVIDER="sarvam",
+        STT_SEGMENT_MODEL="saaras:v4",
+        STT_SEGMENT_API_KEY="test-sarvam",
+    )
+    def test_whole_recording_keeps_the_configured_speech_provider(self):
+        for task, expected in [
+            ("transcribe", "/v1/audio/transcriptions"),
+            ("translate", "/v1/translation/audio/translations"),
+        ]:
+            with self.subTest(task=task), override_settings(STT_TASK=task):
+                self.responses.append((200, {"text": "Synthetic cough"}))
+                audio = BytesIO(b"whole recording")
+                audio.name = "full-recording.wav"
+                LiteLLMPipeline().transcribe(audio, language="ml")
+                self.assertEqual(self.requests[-1][0], expected)
+
+    def test_sarvam_rejects_incomplete_configuration_without_request(self):
+        stage = {
+            "STT_SEGMENT_PROVIDER": "sarvam",
+            "STT_SEGMENT_MODEL": "saaras:v4",
+            "STT_SEGMENT_API_KEY": "test-sarvam",
+        }
+        for overrides in [
+            {"STT_SEGMENT_API_KEY": ""},
+            {"STT_SEGMENT_BASE_URL": ""},
+            {"STT_SEGMENT_API_VERSION": "2024-01-01"},
+            {"STT_SEGMENT_BASE_URL": "ftp://speech.example"},
+            {"STT_SEGMENT_BASE_URL": "https://user:secret@speech.example"},
+        ]:
+            with (
+                self.subTest(overrides=overrides),
+                override_settings(**stage | overrides),
+            ):
+                audio = BytesIO(b"segment audio")
+                audio.name = "0.wav"
+                with self.assertRaises(PipelineNotConfigured):
+                    LiteLLMPipeline().transcribe(audio, language="ml", segment=True)
+        self.assertEqual(self.requests, [])
+
+    @override_settings(
+        STT_SEGMENT_PROVIDER="sarvam",
+        STT_SEGMENT_MODEL="saaras:v4",
+        STT_SEGMENT_API_KEY="test-sarvam",
+    )
+    def test_sarvam_failures_are_surfaced_without_retries(self):
+        for response, expected in [
+            (
+                (403, {"error": {"code": "invalid_api_key_error"}}),
+                httpx.HTTPStatusError,
+            ),
+            (
+                (500, {"error": {"code": "internal_server_error"}}),
+                httpx.HTTPStatusError,
+            ),
+            ((200, {"transcript": " "}), ProviderResponseError),
+            (
+                (200, {"transcript": "Cough", "language_code": []}),
+                ProviderResponseError,
+            ),
+        ]:
+            with self.subTest(response=response):
+                self.responses.append(response)
+                before = len(self.requests)
+                audio = BytesIO(b"segment audio")
+                audio.name = "0.wav"
+                with self.assertRaises(expected):
+                    LiteLLMPipeline().transcribe(audio, language="ml", segment=True)
+                self.assertEqual(len(self.requests), before + 1)
 
     def test_actual_sdk_does_not_retry_provider_errors(self):
         self.responses.append((500, {"error": {"message": "Synthetic failure"}}))

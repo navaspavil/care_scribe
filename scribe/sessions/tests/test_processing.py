@@ -26,7 +26,7 @@ from scribe.sessions.services import commit_session, create_session, store_audio
 
 
 class FakePipeline:
-    def transcribe(self, audio, *, language):
+    def transcribe(self, audio, *, language, segment=False):
         if audio.read() != b"first-recording":
             raise AssertionError(
                 "Whole-file transcription must use the first attachment"

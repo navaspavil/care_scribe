@@ -45,7 +45,11 @@ def claim_segment(segment_id):
             segment.attempts += 1
             segment.lease_token = uuid.uuid4()
             segment.lease_expires_at = timezone.now() + timedelta(
-                seconds=2 * settings.STT_TIMEOUT_SECONDS + 60
+                seconds=2
+                * max(
+                    settings.STT_TIMEOUT_SECONDS, settings.STT_SEGMENT_TIMEOUT_SECONDS
+                )
+                + 60
             )
         segment.save()
         return segment if segment.status == AudioSegment.Status.TRANSCRIBING else None
@@ -78,7 +82,9 @@ def process_segment(segment_id):
                 for chunk in source.chunks():
                     audio.write(chunk)
             audio.seek(0)
-            result = pipeline.transcribe(audio, language=segment.session.language)
+            result = pipeline.transcribe(
+                audio, language=segment.session.language, segment=True
+            )
         if not isinstance(result.text, str) or not result.text.strip():
             raise ValueError("Empty segment transcription")
         finish_segment(

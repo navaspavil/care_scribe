@@ -52,7 +52,7 @@ def float_wav_bytes(samples):
 
 
 class FullPipeline:
-    def transcribe(self, audio, *, language):
+    def transcribe(self, audio, *, language, segment=False):
         with wave.open(audio, "rb") as recording:
             if recording.readframes(recording.getnframes()) != struct.pack(
                 "<4h", 100, 200, 300, 400

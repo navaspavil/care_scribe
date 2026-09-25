@@ -25,7 +25,7 @@ ROOT = "/api/v1/scribe_sessions"
 
 
 class StreamingPipeline:
-    def transcribe(self, audio, *, language):
+    def transcribe(self, audio, *, language, segment=False):
         text = audio.read().decode()
         if text == "fail":
             raise ValueError("Sensitive provider detail")
@@ -54,6 +54,18 @@ class StreamingAPITests(TestCase):
         self.client = APIClient()
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {secret}")
         self.url = f"{ROOT}/{self.session.pk}"
+
+    @override_settings(
+        SCRIBE_PIPELINE_BACKEND="scribe.sessions.pipeline.LiteLLMPipeline"
+    )
+    def test_segment_transcription_requests_the_short_audio_stage(self):
+        self.upload("segments", 0)
+        with patch(
+            "scribe.sessions.pipeline.LiteLLMPipeline.transcribe",
+            return_value=TranscriptResult("Synthetic transcript", "en"),
+        ) as transcribe:
+            process_segment(self.session.audio_segments.get().pk)
+        self.assertTrue(transcribe.call_args.kwargs["segment"])
 
     def upload(self, kind, seq, data=b"synthetic bytes", **extra):
         key = "chunk" if kind == "chunks" else "segment"
