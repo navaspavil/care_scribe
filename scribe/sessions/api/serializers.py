@@ -135,11 +135,29 @@ def serialize_session(session):
             }
             for output in session.outputs.all()
         ],
-        "usage": {
-            "cost": 0,
-            "total_tokens": 0,
-            "audio_seconds": 0,
-            "pages": 0,
-            "by_function": {},
-        },
+        "usage": usage_totals(session),
+    }
+
+
+def usage_totals(session):
+    events = list(session.usage_events.all())
+    by_function = {}
+    for event in events:
+        totals = by_function.setdefault(
+            event.function, {"cost": 0.0, "total_tokens": 0, "audio_seconds": 0.0}
+        )
+        totals["cost"] += float(event.cost)
+        totals["total_tokens"] += event.input_tokens + event.output_tokens
+        totals["audio_seconds"] += event.audio_seconds
+    for totals in by_function.values():
+        totals["cost"] = round(totals["cost"], 6)
+        totals["audio_seconds"] = round(totals["audio_seconds"], 3)
+    return {
+        "cost": round(sum(totals["cost"] for totals in by_function.values()), 6),
+        "total_tokens": sum(totals["total_tokens"] for totals in by_function.values()),
+        "audio_seconds": round(
+            sum(totals["audio_seconds"] for totals in by_function.values()), 3
+        ),
+        "pages": 0,
+        "by_function": by_function,
     }

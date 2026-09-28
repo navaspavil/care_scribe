@@ -21,6 +21,7 @@ from scribe.sessions.models import (
 )
 from scribe.sessions.pipeline import PipelineNotConfigured, TranscriptResult
 from scribe.sessions.streaming import assembled_audio
+from scribe.sessions.usage import record_usage
 
 logger = logging.getLogger(__name__)
 CONTENT_TYPE_EXTENSIONS = {
@@ -172,6 +173,7 @@ def process_run(run_id):
                             local_audio.write(chunk)
                     local_audio.seek(0)
                     result = pipeline.transcribe(local_audio, language=session.language)
+                    record_usage(run.session_id, run, result.usage)
             if not isinstance(result.text, str) or not result.text.strip():
                 raise ValueError("Empty transcription")
             if not save_if_owned(
@@ -197,6 +199,7 @@ def process_run(run_id):
                     status, errors = Output.Status.SUCCESS, []
                 else:
                     result = pipeline.structure(transcript.text, output.declaration)
+                    record_usage(run.session_id, run, result.usage)
                     data, errors = result.data, result.errors
                     status = (
                         Output.Status.SUCCESS if result.valid else Output.Status.PARTIAL

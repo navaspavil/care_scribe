@@ -233,6 +233,30 @@ class OutboxEvent(models.Model):
         return f"Outbox event {self.pk}"
 
 
+class UsageEvent(models.Model):
+    # Append-only: a retry or provider fallback spends again, so rows accumulate.
+    session = models.ForeignKey(
+        Session, related_name="usage_events", on_delete=models.CASCADE
+    )
+    run = models.ForeignKey(
+        ProcessingRun, null=True, related_name="usage_events", on_delete=models.SET_NULL
+    )
+    function = models.CharField(max_length=16)
+    provider = models.CharField(max_length=64, blank=True)
+    model = models.CharField(max_length=128, blank=True)
+    input_tokens = models.PositiveIntegerField(default=0)
+    output_tokens = models.PositiveIntegerField(default=0)
+    audio_seconds = models.FloatField(default=0)
+    cost = models.DecimalField(max_digits=12, decimal_places=6, default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["id"]
+
+    def __str__(self):
+        return f"Usage event {self.pk} ({self.function})"
+
+
 class IdempotencyRecord(models.Model):
     token = models.ForeignKey("accounts.ApiToken", on_delete=models.CASCADE)
     key = models.CharField(max_length=255)

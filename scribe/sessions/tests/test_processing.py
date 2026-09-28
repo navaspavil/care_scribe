@@ -22,7 +22,12 @@ from scribe.sessions.processing import (
     process_run,
     save_if_owned,
 )
-from scribe.sessions.services import commit_session, create_session, store_audio
+from scribe.sessions.services import (
+    commit_session,
+    create_session,
+    retry_full_recording,
+    store_audio,
+)
 
 
 class FakePipeline:
@@ -31,12 +36,32 @@ class FakePipeline:
             raise AssertionError(
                 "Whole-file transcription must use the first attachment"
             )
-        return TranscriptResult("Synthetic transcription", language or "en")
+        return TranscriptResult(
+            "Synthetic transcription",
+            language or "en",
+            {
+                "function": "stt",
+                "provider": "groq",
+                "model": "whisper-large-v3",
+                "audio_seconds": 12.5,
+                "cost": 0.0004,
+            },
+        )
 
     def structure(self, transcript, declaration):
         if declaration.get("template_ref") == "fail":
             raise ValueError("Sensitive provider failure detail")
-        return OutputResult({"note": "Synthetic note"})
+        return OutputResult(
+            {"note": "Synthetic note"},
+            usage={
+                "function": "extraction",
+                "provider": "bedrock",
+                "model": "gpt-5.6-luna",
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "cost": 0.002,
+            },
+        )
 
 
 @override_settings(
@@ -112,6 +137,32 @@ class ProcessingTests(TestCase):
         self.assertEqual(structure.call_count, 1)
         self.session.refresh_from_db()
         self.assertEqual(self.session.status, "completed")
+
+    def test_usage_is_recorded_per_attempt_and_accumulates_on_recommit(self):
+        process_run(self.run.pk)
+        events = list(self.session.usage_events.all())
+        self.assertEqual([event.function for event in events], ["stt", "extraction"])
+        self.assertEqual(events[0].audio_seconds, 12.5)
+        self.assertEqual(events[0].model, "whisper-large-v3")
+        self.assertEqual(events[1].input_tokens, 1000)
+        self.assertEqual(float(events[1].cost), 0.002)
+        self.assertEqual([event.run_id for event in events], [self.run.pk] * 2)
+
+        commit_session(self.session.pk)
+        process_run(self.session.runs.latest("number").pk)
+        functions = list(self.session.usage_events.values_list("function", flat=True))
+        # Recommit reuses the transcript and the successful output, so nothing
+        # new is charged; the failing output never reaches the provider.
+        self.assertEqual(functions, ["stt", "extraction"])
+
+        retry_full_recording(self.session.pk)
+        process_run(self.session.runs.latest("number").pk)
+        functions = list(self.session.usage_events.values_list("function", flat=True))
+        self.assertEqual(functions, ["stt", "extraction", "stt", "extraction"])
+        self.assertAlmostEqual(
+            float(sum(event.cost for event in self.session.usage_events.all())),
+            0.0048,
+        )
 
     def test_expired_lease_revokes_old_worker(self):
         old_run = claim_run(self.run.pk)

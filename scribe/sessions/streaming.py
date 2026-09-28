@@ -13,6 +13,7 @@ from django.utils.module_loading import import_string
 
 from scribe.sessions.models import AudioFile, AudioSegment, ProcessingRun, Session
 from scribe.sessions.pipeline import PipelineNotConfigured
+from scribe.sessions.usage import record_usage
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +88,7 @@ def process_segment(segment_id):
             )
         if not isinstance(result.text, str) or not result.text.strip():
             raise ValueError("Empty segment transcription")
+        record_usage(segment.session_id, None, result.usage)
         finish_segment(
             segment,
             status=AudioSegment.Status.DONE,

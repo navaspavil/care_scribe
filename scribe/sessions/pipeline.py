@@ -1,5 +1,6 @@
 import json
 import os
+import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -27,6 +28,7 @@ class PipelineNotConfigured(Exception):
 class TranscriptResult:
     text: str
     language: str | None = None
+    usage: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -34,10 +36,25 @@ class OutputResult:
     data: dict
     valid: bool = True
     errors: list = field(default_factory=list)
+    usage: dict = field(default_factory=dict)
 
 
 class ProviderResponseError(Exception):
     pass
+
+
+def audio_duration(audio):
+    """Seconds of PCM WAV audio, or 0 for containers we cannot read locally."""
+    position = audio.tell() if audio.seekable() else None
+    try:
+        with wave.open(audio, "rb") as recording:
+            rate = recording.getframerate()
+            return recording.getnframes() / float(rate) if rate else 0.0
+    except Exception:
+        return 0.0
+    finally:
+        if position is not None:
+            audio.seek(position)
 
 
 SARVAM_CONTENT_TYPES = {
@@ -120,6 +137,7 @@ class LiteLLMPipeline:
         }:
             raise PipelineNotConfigured()
         options["response_format"] = mode
+        seconds = audio_duration(audio)
         if options.get("custom_llm_provider") == "sarvam":
             response = self.sarvam(audio, options, task=task, language=language)
         elif task == "translate":
@@ -138,7 +156,54 @@ class LiteLLMPipeline:
             raise ProviderResponseError()
         if detected is not None and not isinstance(detected, str):
             raise ProviderResponseError()
-        return TranscriptResult(text, "en" if task == "translate" else detected)
+        seconds = seconds or float(payload.get("duration") or 0)
+        usage = {
+            "function": "stt",
+            "provider": options.get("custom_llm_provider", ""),
+            "model": options["model"],
+            "audio_seconds": seconds,
+            "cost": self.speech_cost(
+                stage, options["model"], seconds, options.get("custom_llm_provider", "")
+            ),
+        }
+        return TranscriptResult(text, "en" if task == "translate" else detected, usage)
+
+    def speech_cost(self, stage, model, seconds, provider=""):
+        price = getattr(settings, f"{stage}_PRICE_PER_MINUTE", 0) or 0
+        if price:
+            return float(price) * seconds / 60
+        # LiteLLM keys most speech models by provider prefix (groq/whisper-large-v3).
+        bare = model.rpartition("/")[2]
+        names = [model, f"{provider}/{bare}" if provider else bare, bare]
+        info = next(
+            (
+                litellm.model_cost.get(name)
+                for name in names
+                if litellm.model_cost.get(name)
+            ),
+            {},
+        )
+        return float(info.get("input_cost_per_second") or 0) * seconds
+
+    def completion_usage(self, response, payload, options):
+        counts = payload.get("usage") or {}
+        input_tokens = int(counts.get("prompt_tokens") or 0)
+        output_tokens = int(counts.get("completion_tokens") or 0)
+        hidden = getattr(response, "_hidden_params", None)
+        cost = float((hidden or {}).get("response_cost") or 0)
+        if not cost:
+            cost = (
+                input_tokens * float(settings.EXTRACTION_INPUT_PRICE_PER_MILLION)
+                + output_tokens * float(settings.EXTRACTION_OUTPUT_PRICE_PER_MILLION)
+            ) / 1_000_000
+        return {
+            "function": "extraction",
+            "provider": options.get("custom_llm_provider", ""),
+            "model": options["model"],
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cost": cost,
+        }
 
     def sarvam(self, audio, options, *, task, language):
         base_url, api_key = options.get("api_base"), options.get("api_key")
@@ -253,7 +318,7 @@ class LiteLLMPipeline:
             raise ProviderResponseError() from error
         if not isinstance(data, dict):
             raise ProviderResponseError()
-        return data
+        return data, self.completion_usage(response, payload, options)
 
     def structure(self, transcript, declaration):
         model_schema, validation_schema = build_schemas(declaration)
@@ -270,7 +335,7 @@ class LiteLLMPipeline:
                 {"transcript": transcript, "schema": model_schema}, ensure_ascii=False
             )
         messages.append({"role": "user", "content": content})
-        data = self.complete(messages, model_schema)
+        data, usage = self.complete(messages, model_schema)
         errors = validate_output(data, validation_schema)
         if errors:
             messages.extend(
@@ -284,6 +349,8 @@ class LiteLLMPipeline:
                     },
                 ]
             )
-            data = self.complete(messages, model_schema)
+            data, repair = self.complete(messages, model_schema)
+            for key in ("input_tokens", "output_tokens", "cost"):
+                usage[key] += repair[key]
             errors = validate_output(data, validation_schema)
-        return OutputResult(data, valid=not errors, errors=errors)
+        return OutputResult(data, valid=not errors, errors=errors, usage=usage)

@@ -11,7 +11,7 @@ from rest_framework.test import APIClient
 from scribe.accounts.authentication import mint_session_token
 from scribe.accounts.models import Account, ApiToken
 from scribe.sessions.api.serializers import CreateSessionSerializer
-from scribe.sessions.models import AudioSegment, OutboxEvent, Session
+from scribe.sessions.models import AudioSegment, OutboxEvent, Session, UsageEvent
 from scribe.sessions.services import create_session
 
 ROOT = "/api/v1/scribe_sessions"
@@ -167,6 +167,52 @@ class SessionAPITests(TestCase):
         self.assertFalse(
             any(path.is_file() for path in Path(self.directory.name).rglob("*"))
         )
+
+    def test_usage_totals_are_reported_by_function(self):
+        session_id = self.create()
+        UsageEvent.objects.create(
+            session_id=session_id, function="stt", audio_seconds=12.5, cost="0.000385"
+        )
+        UsageEvent.objects.create(
+            session_id=session_id,
+            function="extraction",
+            input_tokens=1000,
+            output_tokens=200,
+            cost="0.002",
+        )
+        UsageEvent.objects.create(
+            session_id=session_id,
+            function="extraction",
+            input_tokens=500,
+            output_tokens=100,
+            cost="0.001",
+        )
+        usage = self.client.get(f"{ROOT}/{session_id}").data["usage"]
+        self.assertEqual(usage["cost"], 0.003385)
+        self.assertEqual(usage["total_tokens"], 1800)
+        self.assertEqual(usage["audio_seconds"], 12.5)
+        self.assertEqual(usage["pages"], 0)
+        self.assertEqual(
+            usage["by_function"],
+            {
+                "stt": {
+                    "cost": 0.000385,
+                    "total_tokens": 0,
+                    "audio_seconds": 12.5,
+                },
+                "extraction": {
+                    "cost": 0.003,
+                    "total_tokens": 1800,
+                    "audio_seconds": 0.0,
+                },
+            },
+        )
+
+    def test_unprocessed_session_reports_zero_usage(self):
+        usage = self.client.get(f"{ROOT}/{self.create()}").data["usage"]
+        self.assertEqual(usage["cost"], 0)
+        self.assertEqual(usage["total_tokens"], 0)
+        self.assertEqual(usage["by_function"], {})
 
     def test_output_validation(self):
         valid = CreateSessionSerializer(

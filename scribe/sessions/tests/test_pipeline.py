@@ -1,5 +1,6 @@
 import json
 import os
+import wave
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
@@ -37,15 +38,26 @@ FORM = {
 }
 
 
-def completion(data, *, finish_reason="stop", refusal=None):
+def completion(data, *, finish_reason="stop", refusal=None, usage=None):
     return {
         "choices": [
             {
                 "finish_reason": finish_reason,
                 "message": {"content": json.dumps(data), "refusal": refusal},
             }
-        ]
+        ],
+        "usage": usage or {"prompt_tokens": 1200, "completion_tokens": 300},
     }
+
+
+def wav_audio(seconds, rate=16000):
+    audio = BytesIO()
+    with wave.open(audio, "wb") as recording:
+        recording.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        recording.writeframes(b"\x00\x00" * int(rate * seconds))
+    audio.seek(0)
+    audio.name = "segment.wav"
+    return audio
 
 
 class ProviderSDKMixin:
@@ -85,6 +97,74 @@ class ProviderSDKMixin:
     EXTRACTION_TIMEOUT_SECONDS=23,
 )
 class ProviderContractTests(ProviderSDKMixin, SimpleTestCase):
+    @override_settings(
+        EXTRACTION_INPUT_PRICE_PER_MILLION=2.0,
+        EXTRACTION_OUTPUT_PRICE_PER_MILLION=10.0,
+    )
+    def test_extraction_usage_reports_tokens_and_configured_price(self):
+        self.mock_sdk([completion({"note": "Synthetic note"})])
+        usage = (
+            LiteLLMPipeline().structure("Synthetic transcript", {"type": "note"}).usage
+        )
+        self.assertEqual(usage["function"], "extraction")
+        self.assertEqual(usage["model"], "configured-extractor")
+        self.assertEqual(usage["input_tokens"], 1200)
+        self.assertEqual(usage["output_tokens"], 300)
+        # 1200 * 2/1e6 + 300 * 10/1e6
+        self.assertAlmostEqual(usage["cost"], 0.0054)
+
+    @override_settings(
+        EXTRACTION_INPUT_PRICE_PER_MILLION=2.0,
+        EXTRACTION_OUTPUT_PRICE_PER_MILLION=10.0,
+    )
+    def test_repair_call_adds_to_reported_usage(self):
+        self.mock_sdk(
+            [
+                completion({"days": -1}),
+                completion(
+                    {"days": 4},
+                    usage={"prompt_tokens": 800, "completion_tokens": 100},
+                ),
+            ]
+        )
+        usage = LiteLLMPipeline().structure("Symptoms for four days.", FORM).usage
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(usage["input_tokens"], 2000)
+        self.assertEqual(usage["output_tokens"], 400)
+        self.assertAlmostEqual(usage["cost"], 0.008)
+
+    @override_settings(STT_PRICE_PER_MINUTE=0.6)
+    def test_transcription_usage_measures_audio_and_configured_price(self):
+        self.mock_sdk([{"text": "Synthetic transcript", "language": "en"}])
+        usage = LiteLLMPipeline().transcribe(wav_audio(30), language="en").usage
+        self.assertEqual(usage["function"], "stt")
+        self.assertEqual(usage["audio_seconds"], 30.0)
+        self.assertAlmostEqual(usage["cost"], 0.3)
+
+    @override_settings(STT_MODEL="groq/whisper-large-v3", STT_PRICE_PER_MINUTE=0)
+    def test_transcription_falls_back_to_the_litellm_cost_map(self):
+        self.mock_sdk([{"text": "Synthetic transcript", "language": "en"}])
+        usage = LiteLLMPipeline().transcribe(wav_audio(10), language="en").usage
+        self.assertEqual(usage["audio_seconds"], 10.0)
+        self.assertAlmostEqual(usage["cost"], 10 * 3.083e-05)
+
+    @override_settings(
+        STT_PROVIDER="groq", STT_MODEL="whisper-large-v3", STT_PRICE_PER_MINUTE=0
+    )
+    def test_cost_map_lookup_adds_the_provider_prefix(self):
+        self.mock_sdk([{"text": "Synthetic transcript", "language": "en"}])
+        usage = LiteLLMPipeline().transcribe(wav_audio(10), language="en").usage
+        self.assertAlmostEqual(usage["cost"], 10 * 3.083e-05)
+
+    def test_unreadable_audio_reports_no_duration_without_failing(self):
+        self.mock_sdk([{"text": "Synthetic transcript", "language": "en"}])
+        audio = BytesIO(b"not a wav container")
+        audio.name = "segment.webm"
+        usage = LiteLLMPipeline().transcribe(audio, language="en").usage
+        self.assertEqual(usage["audio_seconds"], 0.0)
+        self.assertEqual(usage["cost"], 0)
+        self.assertEqual(self.requests[0]["file"][1].getvalue(), b"not a wav container")
+
     def test_strict_form_sends_descriptions_once_in_schema(self):
         declaration = {
             "type": "form",
