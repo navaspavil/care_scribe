@@ -1,113 +1,123 @@
 # Setup
 
+How to run the Scribe plugin (app `scribe`, package `care_scribe`) in Care's local Docker stack, with the Filly frontend.
+
 ## Requirements
 
-- Docker with Compose v2.24+ and Make (recommended path)
-- Python 3.13 and Pipenv (only for running natively)
-- A CARE instance, if you want the CARE-authenticated flow
+- A Care checkout running with Docker Compose (`docker-compose.yaml` and
+  `docker-compose.local.yaml`), image `care_local`
+- care_fe, with the `care_filly_fe` frontend plugin
+- API keys for the models you choose (see the README's Settings)
 
-## Quick start (Docker)
+## 1. Start Care with the plugin
 
-```sh
+[`dev/compose.care.yaml`](../dev/compose.care.yaml) adds the plugin to Care's
+`backend` and `celery` containers without changing any file in Care. For both
+containers it:
+
+- mounts this checkout at `/plugins/scribe`
+- loads this checkout's `.env` (the `CARE_SCRIBE_*` settings) after Care's
+  `docker/.local.env`
+- sets `ADDITIONAL_PLUGS` at runtime to register the plug, and empties the
+  build argument (the image build cannot see the mount)
+- runs `pip install --editable /plugins/scribe`, then Care's usual start
+  script
+
+From the Care checkout:
+
+```bash
+export SCRIBE_PLUGIN_DIR=/absolute/path/to/scribe_be
+```
+
+```bash
+docker compose -f docker-compose.yaml -f docker-compose.local.yaml -f "$SCRIBE_PLUGIN_DIR/dev/compose.care.yaml" up -d
+```
+
+```bash
+docker compose exec backend python manage.py migrate
+```
+
+Use the same three `-f` files for every later `docker compose` command
+(`restart`, `logs`, `down`), or set them once:
+
+```bash
+export COMPOSE_FILE=docker-compose.yaml:docker-compose.local.yaml:$SCRIBE_PLUGIN_DIR/dev/compose.care.yaml
+```
+
+The backend reloads plugin code by itself. **Celery does not** (its watcher
+only watches `/app`): restart it after changing the plugin or `.env`.
+
+```bash
+docker compose restart backend celery
+```
+
+## 2. Configure models
+
+```bash
 cp .env.example .env
-make up      # build + start db, redis, migrate, backend, worker, scheduler
-make smoke   # verify PostgreSQL, Redis, a real Celery worker, and shared storage
 ```
 
-- Health check: <http://localhost:8000/up> (liveness only, not dependency readiness)
-- Compose project name is `scribe-be`. Default host ports: API `8001`, PostgreSQL `5434`, Redis `6381`. `.env.example` overrides the API port to `8000` via `SCRIBE_PORT`.
-- Override `SCRIBE_PORT`, `POSTGRES_PORT`, `REDIS_PORT` if those ports are taken.
-- `make down` keeps the `postgres-data`, `redis-data`, and `audio-data` volumes. Avoid `down -v` unless you want to delete local data.
+Fill in the API keys, then restart `backend` and `celery`. Check it:
 
-Recreate `backend`, `worker`, and `scheduler` after editing `.env`; Django autoreload does not reload Celery.
+```bash
+docker compose exec backend python manage.py check
+```
 
-## Environment variables
+Without both models, it warns `scribe.W001` and `GET
+/api/scribe/config/` returns `{"enabled": false}`, so the frontend
+offers no recording.
 
-Compose loads `.env` and then `.env.care` (the latter wins). Running natively, set `DJANGO_READ_DOT_ENV_FILE=true` to load `.env`.
+`CARE_SCRIBE_LANGUAGES` sets the languages in Filly's picker. It reaches Filly
+when Celery restarts (its start runs `migrate`). Check it with
+`GET /api/v1/plug_config/care_filly_fe/`, whose `meta.config.FILLY_LANGUAGES` should
+match. See the README's Languages section.
 
-### Core
+## 3. Grant the permission
 
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `DJANGO_SECRET_KEY` | insecure local fallback | Required in deployment |
-| `DJANGO_ALLOWED_HOSTS` | `localhost,127.0.0.1` | Required in deployment |
-| `DJANGO_CSRF_TRUSTED_ORIGINS` | empty | CSRF origins |
-| `DATABASE_URL` | `postgresql://scribe:scribe@localhost:5434/scribe` | Compose points it at `db:5432` |
-| `CELERY_BROKER_URL` | `redis://localhost:6381/0` | Job broker |
-| `CELERY_RESULT_BACKEND` | `redis://localhost:6381/1` | Results, expire after 1h |
-| `STORAGE_SERVICE` | `local` | `local`, `amazon`, or `minio` |
-| `AUDIO_STORAGE_ROOT` | `./storage` | Private local audio root |
-| `S3_BUCKET` / `S3_ENDPOINT_URL` / `S3_REGION` | – / – / `us-east-1` | Required when not `local` |
+Give each clinician a role with **`can_use_filly`** in the facility's
+organization. The plugin adds it to the Doctor, Nurse, Staff, Admin,
+Facility Admin and Administrator roles when Care syncs roles at start-up.
 
-### Providers
+## 4. Frontend
 
-Speech runs through one of three stages. `STT_TASK` (`transcribe` or `translate`) selects the mode; `translate` returns English.
+Install `care_filly_fe` in care_fe as its README describes. It needs no Scribe
+URL: it calls `/api/scribe/` on Care's API origin with the user's Care
+token. Each user enables Filly in their user menu's **Filly** page.
 
-| Group | Variables |
+## Checks
+
+| What | How |
 | --- | --- |
-| Transcription | `STT_PROVIDER`, `STT_MODEL`, `STT_API_KEY`, `STT_BASE_URL`, `STT_API_VERSION`, `STT_RESPONSE_FORMAT` (`json`), `STT_TIMEOUT_SECONDS` (`120`) |
-| Translation | Same names prefixed `STT_TRANSLATION_` |
-| Segment override (optional) | Same names prefixed `STT_SEGMENT_`; blank `STT_SEGMENT_MODEL` keeps segments on the stages above |
-| Extraction | `EXTRACTION_PROVIDER`, `EXTRACTION_MODEL`, `EXTRACTION_API_KEY`, `EXTRACTION_BASE_URL`, `EXTRACTION_API_VERSION`, `EXTRACTION_RESPONSE_FORMAT` (`json_schema`), `EXTRACTION_TIMEOUT_SECONDS` (`120`), `EXTRACTION_MAX_COMPLETION_TOKENS` (`4096`) |
-
-Missing or invalid stage configuration fails the run with `pipeline_not_configured`. Nothing is ever simulated.
-
-Bedrock extraction uses the AWS SDK: `AWS_REGION_NAME`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`. Prefer an IAM role in production.
-
-Optional cost reporting (all rates must share one currency): `STT_PRICE_PER_MINUTE`, `STT_TRANSLATION_PRICE_PER_MINUTE`, `STT_SEGMENT_PRICE_PER_MINUTE`, `EXTRACTION_INPUT_PRICE_PER_MILLION`, `EXTRACTION_OUTPUT_PRICE_PER_MILLION`. Unset values fall back to LiteLLM's cost map.
-
-### CARE
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `CARE_API_URL` | empty | CARE core origin, e.g. `http://localhost:9000` |
-| `CARE_REQUIRED_PERMISSION` | `can_use_filly` | Facility permission required to start a session |
-| `CORS_ALLOWED_ORIGINS` | empty | Frontend origins, e.g. `http://localhost:4000` |
-
-CORS applies under `/api/` only.
-
-## CARE integration setup
-
-Scribe serves only CARE: there are no Scribe accounts or API keys to create.
-
-1. Set `CARE_API_URL` and `CORS_ALLOWED_ORIGINS` in `.env.care`.
-2. Grant clinicians the `can_use_filly` permission in CARE, through a role they hold on the facility. Scribe checks it with CARE when a session is created and on every token refresh, and refuses with 403 without it. Set `CARE_REQUIRED_PERMISSION` to require a different permission.
-
-## Running natively
-
-```sh
-pipenv sync --dev
-export DJANGO_READ_DOT_ENV_FILE=true
-python manage.py migrate
-python manage.py runserver
-celery -A config.celery_app worker -l info
-celery -A config.celery_app beat -l info
-```
-
-The default settings module is `config.settings.local`. PostgreSQL and Redis must be reachable, and Beat must stay running for segment relay and outbox dispatch.
-
-## Common commands
-
-| Command | Purpose |
-| --- | --- |
-| `make up` / `make down` / `make logs` | Lifecycle |
-| `make migrate` / `make checkmigration` | Migrations |
-| `make test` (`path=scribe.core` for a subset) | Django test runner |
-| `make test-coverage` | Coverage run + XML (used by CI) |
-| `make lint` / `make format` | Ruff |
-| `make smoke` | `check_infrastructure` probe |
-
-Provider contract tests expect a 4096 token cap:
-
-```sh
-docker compose exec -e EXTRACTION_MAX_COMPLETION_TOKENS=4096 backend \
-  python manage.py test --settings=config.settings.test
-```
+| Plugin is loaded | `GET /api/scribe/config/` with a Care token returns `{"enabled": …}` (403 without a token, 404 if not installed) |
+| Tables exist | `care_scribe_*` tables after `migrate` |
+| Workers run | `docker compose logs celery` shows `scribe: relay segments` (every 2 s) and `scribe: relay outbox` (every 5 s) |
+| Tests | `docker compose exec backend python manage.py test scribe --settings=config.settings.test --keepdb` |
 
 ## Troubleshooting
 
-- **Port already in use** — override `SCRIBE_PORT`, `POSTGRES_PORT`, or `REDIS_PORT`.
-- **Nothing processes after commit** — the `scheduler` (Celery Beat) container is not running; it dispatches the segment and outbox relays.
-- **`pipeline_not_configured`** — the selected STT or extraction stage has no model/credentials.
-- **CARE 403 on session create** — the user lacks `can_use_filly` on the facility, or the CARE access token is invalid or expired (CARE answers those with 403).
-- **Worker runs stale code** — restart the `worker` container; Celery does not autoreload.
+- **Filly says the service is not available.** `config/` returned 404 (plugin
+  not loaded: check the compose files and `ADDITIONAL_PLUGS`) or
+  `{"enabled": false}` (a model is not set).
+- **403 when creating a session.** The user lacks `can_use_filly` in that
+  facility, or the Care token expired. An expired token's 403 has
+  `"code": "token_not_valid"`, and the frontend retries once with the
+  refreshed token.
+- **Nothing happens after commit.** Celery is not running, or runs old code:
+  restart it. The relays in its log must fire every few seconds.
+- **`pipeline_not_configured`.** The model for that stage, or its key, is
+  missing or invalid. Nothing is ever simulated.
+- **`translation_failed`.** The extraction model could not translate the
+  transcript; check its key and `EXTRACTION_MAX_COMPLETION_TOKENS`.
+- **A Sarvam call fails with audio over 30 s.** Sarvam's REST limit; segments
+  from the frontend are 25 s at most, so this means a client sent longer
+  ones.
+- **`pip` conflicts at start-up.** The plugin pins `litellm==1.102.1` and
+  `jsonschema>=4.25,<5`; check `docker compose logs backend`.
+
+## Production notes
+
+- Care's production Celery worker runs with a concurrency of 1 by default,
+  and model calls can take up to the configured timeouts (120 s). Give the
+  worker more concurrency, or a dedicated worker, for real use.
+- Audio is stored in Care's patient bucket under `care_scribe/` and never
+  served by URL. Use only test recordings, not patient data, to try models.

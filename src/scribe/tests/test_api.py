@@ -1,0 +1,215 @@
+from datetime import timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+from django.utils import timezone
+
+from scribe.models import AudioSegment, OutboxEvent, Session, UsageEvent
+from scribe.serializers import CreateSessionSerializer
+from scribe.tests.base import ROOT, ScribeAPITestCase
+
+
+class SessionAPITests(ScribeAPITestCase):
+    def test_segment_workflow_and_private_storage(self):
+        session = self.api_session()
+        self.assertEqual(self.client.get(self.url(session)).status_code, 202)
+        response = self.upload(session, 0, content_type="audio/wav;codecs=pcm")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data, {"received": 0})
+        segment = AudioSegment.objects.get(session=session)
+        self.assertEqual(segment.content_type, "audio/wav")
+        with segment.data.open("rb") as stored:
+            self.assertEqual(stored.read(), b"synthetic-audio")
+        response = self.client.post(self.url(session, "commit/"))
+        self.assertEqual(response.status_code, 202, response.data)
+        self.assertEqual(response.data["status"], "processing")
+        self.assertEqual(
+            response.data["segments"],
+            [{"seq": 0, "status": "pending", "error_code": None}],
+        )
+        self.assertEqual(OutboxEvent.objects.count(), 1)
+        self.assertEqual(
+            self.client.post(self.url(session, "commit/")).status_code, 409
+        )
+        self.assertEqual(self.upload(session, 1).status_code, 409)
+
+    def test_validation_and_limits(self):
+        session = self.api_session()
+        response = self.client.post(self.url(session, "commit/"))
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.data,
+            {
+                "detail": "No audio uploaded for this session",
+                "code": "audio_upload_failed",
+            },
+        )
+        self.assertEqual(
+            self.upload(session, 0, content_type="text/plain").status_code, 400
+        )
+        with patch("scribe.services.MAX_AUDIO_BYTES", 4):
+            self.assertEqual(self.upload(session, 0, b"123").status_code, 200)
+            response = self.upload(session, 1, b"45")
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.data["code"], "audio_upload_failed")
+        self.assertEqual(AudioSegment.objects.filter(session=session).count(), 1)
+
+    def test_invalid_create_payloads_create_nothing(self):
+        for data in (
+            {"facility_id": "../other"},
+            {"facility_id": str(self.facility.external_id), "language": "en"},
+            {
+                "facility_id": str(self.facility.external_id),
+                "fields": [{"key": "x", "type": "unknown"}],
+            },
+            {
+                "facility_id": str(self.facility.external_id),
+                "fields": [{"key": "x", "type": "string"}] * 2,
+            },
+            {"facility_id": str(self.facility.external_id), "mode": "unknown"},
+        ):
+            with self.subTest(data=data):
+                response = self.client.post(f"{ROOT}/", data, format="json")
+                self.assertEqual(response.status_code, 400, response.data)
+        self.assertFalse(Session.objects.exists())
+
+    def test_expiry_and_terminal_http_codes(self):
+        session = self.api_session()
+        Session.objects.filter(pk=session.pk).update(
+            expires_at=timezone.now() - timedelta(seconds=1)
+        )
+        response = self.upload(session, 0)
+        self.assertEqual(response.status_code, 410)
+        self.assertEqual(response.data["code"], "session_expired")
+        self.assertEqual(
+            self.client.post(self.url(session, "commit/")).status_code, 410
+        )
+        self.assertEqual(self.client.get(self.url(session)).status_code, 202)
+        for status, http_status in (
+            ("failed", 200),
+            ("completed", 200),
+            ("partial", 206),
+        ):
+            Session.objects.filter(pk=session.pk).update(status=status)
+            self.assertEqual(
+                self.client.get(self.url(session)).status_code, http_status
+            )
+
+    def test_upload_transaction_failure_removes_blob(self):
+        session = self.api_session()
+        self.client.raise_request_exception = False
+        with (
+            patch(
+                "scribe.services.AudioSegment.save",
+                side_effect=RuntimeError("private detail"),
+            ),
+            self.assertLogs("django.request", "ERROR"),
+        ):
+            response = self.upload(session, 0)
+        self.assertEqual(response.status_code, 500)
+        self.assertNotIn(b"private detail", response.content)
+        self.assertFalse(AudioSegment.objects.exists())
+        self.assertFalse(
+            any(path.is_file() for path in Path(self.storage_root).rglob("*"))
+        )
+
+    def test_usage_totals_are_reported_by_function(self):
+        session = self.api_session()
+        UsageEvent.objects.create(
+            session=session, function="stt", audio_seconds=12.5, cost="0.000385"
+        )
+        UsageEvent.objects.create(
+            session=session, function="translation", input_tokens=300, cost="0.0001"
+        )
+        UsageEvent.objects.create(
+            session=session,
+            function="extraction",
+            input_tokens=1000,
+            output_tokens=200,
+            cost="0.002",
+        )
+        UsageEvent.objects.create(
+            session=session,
+            function="extraction",
+            input_tokens=500,
+            output_tokens=100,
+            cost="0.001",
+        )
+        usage = self.client.get(self.url(session)).data["usage"]
+        self.assertEqual(usage["cost"], 0.003485)
+        self.assertEqual(usage["total_tokens"], 2100)
+        self.assertEqual(usage["audio_seconds"], 12.5)
+        self.assertEqual(usage["pages"], 0)
+        self.assertEqual(
+            usage["by_function"],
+            {
+                "stt": {"cost": 0.000385, "total_tokens": 0, "audio_seconds": 12.5},
+                "translation": {
+                    "cost": 0.0001,
+                    "total_tokens": 300,
+                    "audio_seconds": 0.0,
+                },
+                "extraction": {
+                    "cost": 0.003,
+                    "total_tokens": 1800,
+                    "audio_seconds": 0.0,
+                },
+            },
+        )
+
+    def test_unprocessed_session_reports_zero_usage(self):
+        usage = self.client.get(self.url(self.api_session())).data["usage"]
+        self.assertEqual(usage["cost"], 0)
+        self.assertEqual(usage["total_tokens"], 0)
+        self.assertEqual(usage["by_function"], {})
+
+    def test_output_errors_are_client_strings(self):
+        session = self.api_session()
+        session.outputs.update(
+            errors=[
+                {"code": "extraction_failed", "message": "Output processing failed"}
+            ]
+        )
+        response = self.client.get(self.url(session))
+        self.assertEqual(
+            response.data["outputs"][0]["errors"], ["Output processing failed"]
+        )
+
+    def test_output_validation(self):
+        valid = CreateSessionSerializer(
+            data={
+                "outputs": [
+                    {"type": "form", "fields": [{"key": "name", "type": "string"}]},
+                    {"type": "note", "template_ref": "Synthetic note prompt"},
+                ]
+            }
+        )
+        self.assertTrue(valid.is_valid(), valid.errors)
+        for data in (
+            {"outputs": []},
+            {"outputs": [{"type": "form"}]},
+            {
+                "outputs": [
+                    {"type": "form", "fields": [{"key": "a", "type": "single_select"}]}
+                ]
+            },
+            {
+                "outputs": [
+                    {"type": "form", "fields": [{"key": "a", "type": "string"}] * 2}
+                ]
+            },
+            {"outputs": [{"type": "form", "page_id": 1}]},
+            {"outputs": [{"type": "note", "page_id": 1}]},
+            {
+                "outputs": [
+                    {
+                        "type": "form",
+                        "fields": [
+                            {"key": "a", "type": "number", "minimum": 2, "maximum": 1}
+                        ],
+                    }
+                ]
+            },
+        ):
+            with self.subTest(data=data):
+                self.assertFalse(CreateSessionSerializer(data=data).is_valid())

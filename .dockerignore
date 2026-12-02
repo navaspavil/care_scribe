@@ -1,9 +1,0 @@
-.env
-.env.*
-.git
-.venv
-**/__pycache__
-.ruff_cache
-.coverage*
-storage
-staticfiles

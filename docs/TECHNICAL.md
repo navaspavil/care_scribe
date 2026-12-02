@@ -1,110 +1,143 @@
-# Technical Overview
+# Technical overview
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    FE[CARE frontend] -->|CARE bearer| API
-    FE -->|scoped mss_ token| API
-    API[Django + DRF - WSGI] --> PG[(PostgreSQL 17)]
-    API --> ST[(Private audio storage)]
-    API -->|on_commit| RQ[(Redis broker)]
-    BEAT[Celery Beat] --> RQ
-    RQ --> W[Celery worker]
+    FE[care_fe + care_filly_fe] -->|Care token| API
+    subgraph Care backend
+      API[scribe views<br>/api/scribe/] --> PG[(Care's PostgreSQL)]
+      API --> S3[(Care's patient bucket<br>care_scribe/)]
+      API -->|on_commit| R[(Care's Redis)]
+    end
+    BEAT[Celery Beat] --> R
+    R --> W[Care's Celery worker]
     W --> PG
-    W --> ST
-    W --> P[LiteLLM / Sarvam / OpenAI-compatible providers]
-    API -->|verify identity + permission| CARE[CARE core API]
+    W --> S3
+    W --> L[LiteLLM: Groq, OpenAI, Azure, Bedrock, …]
+    W --> SV[Sarvam REST]
 ```
 
-HTTP is WSGI only — Django `runserver` locally, Gunicorn in the image. There are no WebSockets or ASGI. Celery runs background work independently.
+The plugin has no process of its own: its views run in Care's backend, its
+tasks in Care's Celery worker, and its relays are registered with Care's
+Celery Beat (`tasks.py`, `on_after_finalize`).
 
-**Stack:** Python 3.13, Django 6.0, DRF 3.16, Celery 5.6, PostgreSQL 17, Redis 8, LiteLLM 1.102, django-storages, httpx, jsonschema, soundfile.
+## Modules (`src/scribe/`)
 
-## Apps
-
-| App | Responsibility |
+| Module | Responsibility |
 | --- | --- |
-| `scribe.core` | Private storage backend, `/up` liveness, infrastructure probe task |
-| `scribe.sessions` | Sessions, audio, transcripts, outputs, processing runs, CARE binding and authentication, scoped session tokens |
-| `scribe.accounts` | Retired. Holds only the migrations that drop the old account and API-token tables; remove once every database has applied them |
-
-Scribe serves only CARE. There are no tenant accounts or account API keys: each session is owned by the CARE user, facility, and CARE instance recorded in its `CareSession`.
+| `apps.py` | App config; `ready()` loads checks, the permission and the tasks |
+| `settings.py` | Plugin settings: plug `configs`, then env `CARE_SCRIBE_*`, then defaults |
+| `checks.py` | `scribe.W001` when a model is not set |
+| `security.py` | The `can_use_filly` permission and its authorization handler |
+| `urls.py`, `views.py`, `serializers.py`, `errors.py` | The API |
+| `services.py` | Create, upload, commit and retry, in transactions |
+| `streaming.py` | Per-segment transcription with leases |
+| `processing.py` | A processing run: transcript, English, extraction |
+| `full_recording.py` | Stitching segments into one WAV for a retry |
+| `llm.py` | LiteLLM pipeline: speech, translation, extraction, usage |
+| `sarvam.py` | Sarvam speech-to-text REST client |
+| `schema.py` | JSON Schema for a form's fields |
+| `storage.py` | Lazy S3 storage on Care's patient bucket |
+| `languages.py` | `LANGUAGES`: session check, and the copy into Filly's plug config after `migrate` |
+| `usage.py` | Usage events and costs |
+| `tasks.py` | Celery tasks and periodic relays |
 
 ## Data model
 
-| Name | Type | Description |
-| --- | --- | --- |
-| `Session` | Root entity | One recording workflow: `status`, `mode`, `modality`, `language`, transcription source, timestamps, 24h expiry. |
-| `CareSession` | One-to-one → `Session` | CARE binding. UUID primary key is the public CARE session ID; stores CARE URL, user UUID, facility UUID. |
-| `AudioPart` | Abstract base | Shared audio fields: bytes, filename, MIME type, size, digest, timestamp. |
-| `AudioChunk` | FK → `Session`, extends `AudioPart` | Replaceable byte chunk, unique `(session, seq)`, plus `final`. |
-| `AudioSegment` | FK → `Session`, extends `AudioPart` | Independently transcribed segment, unique `(session, seq)`, plus status, text/language, error code, attempts, lease fields, `available_at`, delivery count. |
-| `FullRecording` | One-to-one → `Session` | Assembled WAV for whole-recording reprocessing, plus source digest. |
-| `Transcript` | One-to-one → `Session` | Transcript text, language, `edited` flag. |
-| `Output` | FK → `Session` | Requested artifact: type, declaration JSON, status, attempts, result, errors. |
-| `ProcessingRun` | FK → `Session` | One processing attempt: run number, status, lease, attempts, error, optional `previous_result`. Constraints enforce unique run numbers and one active run per session. |
-| `OutboxEvent` | One-to-one → `ProcessingRun` | Durable dispatch record: dispatch timing and delivery count. |
-| `UsageEvent` | Optional FK → `ProcessingRun` | Provider usage: function, provider, model, token/audio counts, cost. |
+Tables are named `care_scribe_<model>`, after the package (the app is `scribe`). None has a foreign key into Care:
+users and facilities are kept by their `external_id`.
 
-## Processing flow
+| Model | Description |
+| --- | --- |
+| `Session` | One recording: `external_id` (the API id), `user_external_id`, `facility_external_id`, status, mode, spoken `language`, transcription source, 24 h expiry. |
+| `AudioSegment` | One uploaded segment, unique `(session, seq)`: file, digest, status, text, language, `translated`, attempts, lease, delivery count. |
+| `FullRecording` | Stitched WAV for a LiteLLM transcription retry, with the digest of its sources. |
+| `Transcript` | Final text (always English), `edited` when the clinician corrected it. |
+| `Output` | Requested output (`transcript` or `form`): declaration, status, attempt, result, errors. |
+| `ProcessingRun` | One attempt at processing: number, status, lease, error, previous result. One active run per session. |
+| `OutboxEvent` | Durable dispatch record for a run. |
+| `UsageEvent` | One model call: function (`stt`, `translation`, `extraction`), provider, model, tokens or audio seconds, cost. |
 
-1. **Create** — CARE validates the caller's identity and facility permission; Scribe creates the session, a transcript output, an optional inline form output, and a short-lived scoped token.
-2. **Upload** — each segment's original bytes are persisted and a transcription job is scheduled `on_commit`. Beat republishes eligible segments every 2s, so a lost job is retried.
-3. **Transcribe** — workers transcribe segments independently and store ordered text, so the transcript grows while recording continues.
-4. **Commit** — creates a `ProcessingRun` and a durable `OutboxEvent`. Beat relays the outbox every 5s.
-5. **Run** — the worker waits for segments to settle, or transcribes an assembled audio source; it persists the transcript, then sends it to extraction once per form/note output.
-6. **Validate** — structured output is validated against a generated JSON Schema; invalid output gets exactly one bounded repair call.
-7. **Poll** — the client reads session detail for transcript, segment, output, and usage state.
+## Processing
 
-Run leases protect concurrent writes and enable recovery after worker loss. Usage recording is best-effort. A full-recording retry archives the previous serialized result and assembles retained PCM WAV segments before reprocessing everything.
+1. **Create.** The view checks `can_use_filly` in the requested facility and
+   creates the session with a transcript output, and a form output when
+   fields are sent.
+2. **Upload.** Each segment is stored and a transcription task is scheduled
+   on commit. Beat republishes waiting segments every 2 s, so a lost task is
+   retried.
+3. **Transcribe a segment.** `STT_SEGMENT_MODEL` (or `STT_MODEL`). Sarvam
+   `saaras` with a non-English language uses `translate` mode and marks the
+   segment `translated`. The transcript grows while recording continues.
+4. **Commit.** Creates a `ProcessingRun` and an `OutboxEvent`; Beat relays the
+   outbox every 5 s.
+5. **Run.** Waits for the segments, joins them, and makes the text English:
+   nothing to do if the session is English or every segment is `translated`;
+   otherwise one `translate_to_english` call with the extraction model
+   (usage `translation`). Saves the transcript with language
+   `en`.
+6. **Extract.** One call per form output, validated against the form's JSON
+   Schema, with one repair call when it does not match.
+7. **Poll.** The frontend reads the session until it is `completed`,
+   `partial` or `failed`.
 
-## API
+### Retry
 
-All routes are WSGI HTTP; there are no WebSocket endpoints.
+- **`structuring`**: re-runs extraction on the stored transcript, or on a
+  corrected one the clinician sends (never translated).
+- **`transcription`** with a LiteLLM `STT_MODEL`: the PCM WAV segments are
+  stitched into one recording and transcribed in one call, then translated.
+- **`transcription`** with a Sarvam `STT_MODEL`: every segment is reset and
+  transcribed again (source `segment_retry`), because Sarvam's REST API takes
+  30 s at most.
 
-| Method | Path | Auth | Purpose |
-| --- | --- | --- | --- |
-| GET/HEAD | `/up` | none | Liveness |
-| GET/HEAD | `/api/v1/healthz` | none | Availability check for the CARE plugin; returns `{"ok": true}` and, unlike `/up`, sends CORS headers |
-| POST | `/api/v1/scribe/sessions` | CARE bearer | Create CARE-bound session + scoped token |
-| POST | `/api/v1/scribe/sessions/{session_id}/token` | CARE bearer | Re-validate binding and mint a fresh scoped token |
-| GET | `/api/v1/scribe_sessions/{session_id}` | scoped `mss_` | Session, transcript, segments, outputs, usage |
-| POST | `/api/v1/scribe_sessions/{session_id}/audio/segments` | scoped `mss_` | Multipart upload (`segment`, `seq`, optional `final`) |
-| POST | `/api/v1/scribe_sessions/{session_id}/commit` | scoped `mss_` | Start processing |
-| POST | `/api/v1/scribe_sessions/{session_id}/retry` | scoped `mss_` | Retry transcription or structuring |
+Each output may be retried 3 times. The previous result is kept on the run.
 
-`{session_id}` is the `CareSession` UUID on `/scribe/sessions/…` routes and the numeric `Session` ID on `/scribe_sessions/…` routes. Create returns `session_id` (UUID binding), `medispeak_session_id` (numeric), `expires_at`, `token`, and `token_expires_at`.
+## Models and providers
 
-DRF defaults to `IsAuthenticated` with no default authentication class; every view picks CARE or scoped-token authentication explicitly.
+`LiteLLMPipeline.configuration(stage)` builds the call options for `STT`,
+`STT_SEGMENT` or `EXTRACTION`: the provider comes from the model's prefix
+(`litellm.get_llm_provider`, or `sarvam/`), plus the stage's key, base URL,
+API version and timeout. Bedrock and SageMaker get the plugin's
+`AWS_*` settings with each call. Speech uses `litellm.transcription`;
+translation and extraction use `litellm.completion`. LiteLLM is imported
+lazily and uses its bundled cost map (no network fetch). A cost LiteLLM
+reports is used first; the price settings are the fallback.
 
-## Authentication
+## Security
 
-- **CARE bearer** — forwarded only to `CARE_API_URL`, calling `/api/v1/users/getcurrentuser/` for identity and `/api/v1/facility/{facility_id}/` for permissions. Redirects are not followed, the timeout is 10s, Scribe tokens are rejected on these routes, and CARE access tokens are never stored. Missing configuration or access fails closed.
-- **Scoped `mss_` token** — signed, bound to one session, valid up to 15 minutes or session expiry, whichever is sooner. Used for upload, commit, poll, and retry, so recording never waits on a CARE round trip. It is minted only after CARE checks, and refreshed only for the same CARE user and instance after `can_use_filly` is checked again, so revoking that permission in CARE cuts access within 15 minutes.
-
-## Background jobs
-
-All tasks use the default Celery queue.
-
-| Task | Trigger | Purpose |
-| --- | --- | --- |
-| `scribe.sessions.tasks.transcribe_segment` | on commit hook / relay | Transcribe one segment |
-| `scribe.sessions.tasks.relay_segments` | Beat, every 2s | Republish eligible segment work |
-| `scribe.sessions.tasks.process_session_run` | outbox relay | Execute a processing run |
-| `scribe.sessions.tasks.relay_outbox` | Beat, every 5s | Dispatch pending or recoverable run events |
-| `scribe.core.tasks.infrastructure_probe` | `check_infrastructure` | Verify DB and shared storage from a real worker |
-
-Run tasks use late acknowledgement and reject-on-worker-lost, so interrupted work is redelivered.
-
-## Storage and security
-
-- Audio is private. `PrivateFileSystemStorage` refuses to generate URLs; S3/MinIO buckets must stay private and are accessed server-side only.
-- Deployment settings enforce HTTPS redirect, secure cookies, HSTS (1 year), `nosniff`, and `X_FRAME_OPTIONS = DENY`.
-- Outputs are drafts for clinician review, not clinical decisions. Do not run smoke tests or provider checks against patient data.
+- **Authentication** is Care's: JWT on every request. A missing or invalid
+  token gets 403 (Care sends no `WWW-Authenticate`), with
+  `"code": "token_not_valid"` for an invalid one.
+- **Authorization** on every call: the session must belong to the user
+  (otherwise 404), and `can_use_filly` must hold in its facility (otherwise
+  403), so revoking the permission takes effect immediately.
+- **Audio** goes to Care's patient bucket under `care_scribe/`, private, and
+  is never served by URL.
+- **Model credentials** are plugin settings, sent only to the configured
+  provider. The frontend never sees them.
+- **Prompts** treat the transcript as data, not instructions.
+- Outputs are drafts for clinician review.
 
 ## Testing
 
-`make test` runs the Django test runner under `config.settings.test`. Provider transport is mocked; there is no live-credential end-to-end test in CI. `scripts/test-care-client.mjs` bundles the sibling `care_filly_fe` API client and asserts the CARE create, 401-refresh, upload, commit, retry, and poll contracts against mocked responses — it is a client contract test, not a live integration test.
+Tests run inside Care (`manage.py test scribe`) with Care's test helpers
+for users, facilities and roles. They clear every `CARE_SCRIBE_*` variable,
+keep audio in a temporary folder, and replace provider calls with mocks or a
+fake pipeline, so no test reaches a provider. Tasks are scheduled on commit:
+use `captureOnCommitCallbacks` and patch the publishers.
 
-Notes for writing tests: segment and run jobs are dispatched via `transaction.on_commit`, so `TransactionTestCase` cases must mock the Celery publishers and `TestCase` cases should use `captureOnCommitCallbacks(execute=True)` with mocked publishers.
+`scripts/test-care-client.mjs` bundles the `care_filly_fe` client and checks
+its calls (paths, Care token, expired-token retry, errors, polling) against
+mocked responses. It is a contract test, not an integration test.
+
+## Known limits
+
+- Care's production Celery worker defaults to a concurrency of 1; model calls
+  can take up to the configured timeouts. A dedicated queue and worker would
+  isolate Scribe.
+- Sarvam's batch API could give a full-context Sarvam retry for long
+  recordings; it is asynchronous and not used.
+- A long transcript is translated in one completion, bounded by
+  `EXTRACTION_MAX_COMPLETION_TOKENS`.

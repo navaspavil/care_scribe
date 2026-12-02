@@ -1,15 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+.venv/
+
+# Secrets and local environment
 .env
 .env.*
 !.env.example
-.venv/
-__pycache__/
-*.py[cod]
-.ruff_cache/
+
+# Tests and tooling caches
 .coverage*
 coverage.xml
 htmlcov/
-storage/
-staticfiles/
-.DS_Store
+.ruff_cache/
+
+# Editors and OS
 .idea/
+.vscode/
+.DS_Store
+
+# Local helper
 scripts/restore-care-permissions.sh

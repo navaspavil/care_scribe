@@ -1,35 +1,57 @@
 [project]
-name = "scribe-backend"
+name = "care_scribe"
 version = "0.1.0"
-description = "Python backend for Medispeak-compatible transcription and extraction"
-requires-python = "==3.13.*"
-dependencies = [
-    "litellm==1.102.1",
-    "celery>=5.6.3",
-    "celery-types>=0.26.0",
-    "django>=6.1.1",
-    "django-environ>=0.14.0",
-    "djangorestframework>=3.18.1",
-    "djangorestframework-stubs>=3.18.1",
+description = "Scribe: a Care plugin that turns a recorded consultation into an English transcript and structured form data"
+readme = "README.md"
+authors = [{ name = "Open Healthcare Network", email = "support@ohc.network" }]
+maintainers = [
+    { name = "Open Healthcare Network", email = "support@ohc.network" },
 ]
+license = { text = "MIT" }
+requires-python = ">= 3.13"
+# Django, Django REST framework, Celery, django-environ and boto3 come from Care.
+dependencies = [
+    "django",
+    "djangorestframework",
+    "celery",
+    "django-environ",
+    "django-storages[s3]",
+    "httpx",
+    "jsonschema>=4.25,<5",
+    "litellm==1.102.1",
+    "soundfile",
+]
+
+[project.optional-dependencies]
+test = [
+    "ruff", # linting
+]
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
 
 [tool.ruff]
 target-version = "py313"
-extend-exclude = ["*/migrations/*"]
+extend-exclude = ["src/scribe/migrations"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "DJ"]
+select = ["E", "W", "F", "I", "UP", "B", "DJ"]
 ignore = ["E501"]
 
+[tool.ruff.lint.isort]
+known-first-party = ["scribe"]
+known-third-party = ["care"]
+
 [tool.ruff.lint.per-file-ignores]
-"config/settings/*.py" = ["F403"]
-"scribe/sessions/models.py" = ["DJ001"]
+"src/scribe/models.py" = ["DJ001"]
 
 [tool.ruff.format]
 quote-style = "double"
 line-ending = "lf"
 
-[tool.coverage.run]
-branch = true
-source = ["scribe", "config"]
-omit = ["*/tests/*", "config/wsgi.py"]
+[tool.uv]
+package = true

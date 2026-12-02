@@ -2,17 +2,45 @@ name: Test
 on: [push, pull_request]
 
 jobs:
-  foundation:
+  lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+      - run: uvx ruff check src
+      - run: uvx ruff format --check src
+
+  test:
+    # Runs the plugin inside Care's local Docker stack, as in development
+    # (dev/compose.care.yaml), so Care itself is not modified.
+    runs-on: ubuntu-latest
+    env:
+      SCRIBE_PLUGIN_DIR: ${{ github.workspace }}/care_scribe
+      COMPOSE: >-
+        docker compose -f docker-compose.yaml -f docker-compose.local.yaml
+        -f ${{ github.workspace }}/care_scribe/dev/compose.care.yaml
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: care_scribe
+      - uses: actions/checkout@v5
+        with:
+          repository: ohcnetwork/care
+          ref: develop
+          path: care
       - uses: docker/setup-buildx-action@v3
-      - run: make up
-      - run: make lint
-      - run: make checkmigration
-      - run: make test-coverage
-      - run: make smoke
+      - name: Start Care with the plugin
+        working-directory: care
+        run: $COMPOSE up -d --build --wait || ($COMPOSE logs --tail=200 && exit 1)
+      - name: Check for missing migrations
+        working-directory: care
+        run: $COMPOSE exec -T backend python manage.py makemigrations scribe --check --dry-run
+      - name: Run the plugin's tests
+        working-directory: care
+        run: $COMPOSE exec -T backend python manage.py test scribe --settings=config.settings.test --noinput
       - if: failure()
-        run: docker compose logs --tail=100
+        working-directory: care
+        run: $COMPOSE logs --tail=200
       - if: always()
-        run: docker compose down
+        working-directory: care
+        run: $COMPOSE down

@@ -1,63 +1,202 @@
-# Scribe Backend
+# care_scribe
 
-Clinical audio transcription and structured extraction service for CARE.
+A [Care](https://github.com/ohcnetwork/care) plugin that turns a recorded
+consultation into an **English transcript** and **filled form fields**, for
+the clinician to review. It is the backend of the Filly frontend plugin
+(`care_filly_fe`).
 
-Clinicians record a consultation from the CARE frontend; Scribe stores the audio
-privately, transcribes it (whole recording or live segments), and extracts a
-structured form or note from the transcript. Every output is a draft for
-clinician review.
+The plugin runs inside Care's backend and Celery worker, uses Care's database
+and patient bucket, and is served at `/api/scribe/`. Every request
+carries the user's Care token, and the user must hold `can_use_filly` in the
+session's facility. There is no separate service, URL, CORS setting or API key
+in the browser.
 
 ## Features
 
-- Live segment upload with a transcript that grows while recording continues
-- Whole-recording transcription, plus retry that reassembles retained segments
-- Structured form/note extraction validated against a generated JSON Schema, with one bounded repair attempt
-- CARE-authenticated session creation and short-lived, session-scoped tokens
-- Durable processing runs with leases, an outbox relay, and worker-loss recovery
-- Private audio storage on local disk, S3, or MinIO
-- Per-session usage and cost reporting
+- **Live transcript.** The frontend uploads each spoken segment (25 s at
+  most) while recording; segments are transcribed as they arrive.
+- **Always English.** Whatever is spoken (Malayalam, Hindi, English, …), the
+  transcript is English. Sarvam's `saaras` models translate in the same call;
+  for other models one translation call runs on the joined transcript.
+- **One integration for most models.** Speech and chat models go through
+  [LiteLLM](https://docs.litellm.ai/docs/providers) (Groq, OpenAI, Azure,
+  Bedrock, …). Sarvam, which handles Indian languages better, has its own
+  client. The provider comes from the model's prefix.
+- **Form extraction** against a JSON Schema built from the form's fields,
+  with one repair attempt when the answer does not match.
+- **Retry** of the transcription or of the extraction, including with a
+  transcript the clinician corrected.
+- **Durable processing.** Runs survive a worker restart (leases, an outbox
+  and periodic relays).
+- **Usage and cost** per session and function (speech, translation,
+  extraction).
 
-## Stack
+Outputs are drafts for clinician review, not clinical decisions.
 
-Python 3.13 · Django 6 · DRF · Celery · PostgreSQL 17 · Redis 8 · LiteLLM · Docker Compose · Ruff
+## Installation
 
-## Quick start
+The repository is `scribe_be` and the Python package is `care_scribe`. The
+Django app inside is `scribe`: the plug's `name`, its URL prefix
+(`/api/scribe/`) and its `configs` key. Tables (`care_scribe_*`), the bucket
+prefix (`care_scribe/`) and environment variables (`CARE_SCRIBE_*`) are named
+after the package.
 
-```sh
-cp .env.example .env
-make up
-make smoke
+### Production
+
+Add the plug to Care's [`plug_config.py`](https://github.com/ohcnetwork/care/blob/develop/plug_config.py),
+rebuild the image and run migrations. Set the models (see [Settings](#settings)),
+then grant `can_use_filly` (see [Permission](#permission)).
+
+```python
+scribe_plug = Plug(
+    name="scribe",
+    package_name="git+https://github.com/<org>/scribe_be.git",
+    version="@main",
+    configs={},  # see Settings
+)
+plugs = [scribe_plug]
 ```
 
-Health check: <http://localhost:8000/up>
+> [!IMPORTANT]
+> Don't install the `care_filly` backend plugin together with this one. Both
+> register the `can_use_filly` permission.
 
-Provider credentials are not needed for the infrastructure checks. See
-[docs/SETUP.md](docs/SETUP.md) for configuration, CARE integration, and native setup.
+### Local development (Care in Docker)
 
-## Common commands
+[`dev/compose.care.yaml`](dev/compose.care.yaml) runs this checkout inside
+Care's local stack without changing any file in Care. From the Care checkout:
 
-```sh
-make test              # make test path=scribe.core for a subset
-make lint              # make format to apply fixes
-make checkmigration
-make logs
-make down              # keeps db, redis, and audio volumes
+```bash
+export SCRIBE_PLUGIN_DIR=/absolute/path/to/scribe_be
+docker compose -f docker-compose.yaml -f docker-compose.local.yaml -f "$SCRIBE_PLUGIN_DIR/dev/compose.care.yaml" up -d
 ```
+
+Then `make migrate`. See [docs/SETUP.md](docs/SETUP.md) for details.
+
+## Settings
+
+Each setting is read from the plug's `configs`, then from the environment
+variable `CARE_SCRIBE_<NAME>`, then the default. Nothing is required at boot;
+`manage.py check` warns (`scribe.W001`) until both models are set, and
+the frontend offers recording only once they are.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `STT_SEGMENT_MODEL` | `""` | Model for live segments, e.g. `sarvam/saaras:v4`. Empty uses `STT_MODEL`. |
+| `STT_SEGMENT_API_KEY`, `_BASE_URL`, `_API_VERSION`, `_TIMEOUT_SECONDS`, `_PRICE_PER_MINUTE` | empty / `0` | Its credentials and options; empty or `0` falls back to the `STT_*` value. |
+| `STT_MODEL` | `""` | Speech model for the whole recording and for segments without a segment model, e.g. `groq/whisper-large-v3`, `openai/gpt-4o-transcribe`, `azure/<deployment>`, `sarvam/saaras:v4`. |
+| `STT_API_KEY` | `""` | Its API key. |
+| `STT_BASE_URL` | `""` | Only for an OpenAI-compatible server, Azure or a Sarvam proxy. |
+| `STT_API_VERSION` | `""` | Azure only. |
+| `STT_RESPONSE_FORMAT` | `"json"` | `json` or `verbose_json` (LiteLLM models). |
+| `STT_TIMEOUT_SECONDS` | `120` | Per call. |
+| `STT_PRICE_PER_MINUTE` | `0.0` | Used when LiteLLM has no price (always for Sarvam). |
+| `EXTRACTION_MODEL` | `""` | Chat model for form extraction and translation, e.g. `openai/gpt-4o-mini`, `bedrock/converse/<model>`. |
+| `EXTRACTION_API_KEY`, `_BASE_URL`, `_API_VERSION` | `""` | As for `STT_*`. Bedrock uses the AWS settings instead of a key. |
+| `EXTRACTION_TIMEOUT_SECONDS` | `120` | Per call. |
+| `EXTRACTION_RESPONSE_FORMAT` | `"json_schema"` | `json_schema` (strict) or `json_object`. |
+| `EXTRACTION_MAX_COMPLETION_TOKENS` | `4096` | Also caps a translation, so keep it large enough for long transcripts. |
+| `EXTRACTION_INPUT_PRICE_PER_MILLION`, `EXTRACTION_OUTPUT_PRICE_PER_MILLION` | `0.0` | Used when LiteLLM reports no cost. |
+| `LANGUAGES` | `""` | Spoken languages users may pick, e.g. `ml,ta,hi,en`. See [Languages](#languages). |
+| `AWS_REGION_NAME`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | `""` | Bedrock models only (env `CARE_SCRIBE_AWS_*`). Sent with each call; Care's own AWS settings are never used for models. |
+
+Keep every price in one currency; the reported total adds them up.
+[`.env.example`](.env.example) shows a working combination.
+
+### Example combinations
+
+| Goal | Settings |
+| --- | --- |
+| Indian languages live, full-context retry | `STT_SEGMENT_MODEL=sarvam/saaras:v4`, `STT_MODEL=groq/whisper-large-v3` |
+| Sarvam only | `STT_MODEL=sarvam/saaras:v4` (a retry re-runs each segment) |
+| One OpenAI key | `STT_MODEL=openai/gpt-4o-transcribe`, `EXTRACTION_MODEL=openai/gpt-4o-mini` |
+
+## How English output works
+
+| Speech model | Spoken language | What happens |
+| --- | --- | --- |
+| `sarvam/saaras:*` | not English, or not chosen | Sarvam's `translate` mode returns English; no extra call. |
+| `sarvam/saaras:*` | English | `transcribe` mode. |
+| any other model | not English | Transcribed, then one call to `EXTRACTION_MODEL` translates the joined transcript. |
+| any model | English | No translation. |
+
+A transcript the clinician edited is never translated again. The spoken
+language is kept on the session; the transcript's language is always `en`.
+Which languages users can pick is set by `LANGUAGES` (see below).
+
+## Languages
+
+`CARE_SCRIBE_LANGUAGES=ml,ta,hi,en` (or `"LANGUAGES": "ml,ta,hi,en"` in the
+plug's `configs`) sets the languages in Filly's picker. Auto-detect is always
+offered as well.
+
+- **Filly needs no change.** Filly builds its picker from `FILLY_LANGUAGES` in
+  its plug config, which care_fe loads from Care's plug config API. After every
+  `migrate`, Scribe writes the list into that row (slug or name `care_filly_fe`)
+  and clears Care's cached copy. Care runs `migrate` whenever Celery (dev) or
+  Beat (prod) starts, so restarting them applies a change.
+- **Scribe enforces it.** Creating a session with a language that is not in
+  the list (or `auto`) is refused with 400. `config/` reports the list.
+- **Filly's own setting is the backup.** With `LANGUAGES` empty, Scribe
+  neither writes nor checks anything, and Filly uses its plug config's
+  `FILLY_LANGUAGES` as an admin left it, then its `REACT_FILLY_LANGUAGES`
+  build setting, then Auto-detect alone. Scribe never creates Filly's plug
+  config row; without one, Filly uses its build setting.
+- Use codes your speech models accept: two-letter codes (`ml`, `hi`, …), which
+  Scribe turns into `ml-IN` for Sarvam. While `LANGUAGES` is set, an admin's
+  edit to `FILLY_LANGUAGES` is replaced on the next `migrate`.
+
+### Sarvam's 30-second limit
+
+Sarvam's REST API takes 30 s of audio at most, and its batch API is
+asynchronous (minutes per job), so it is not used. Live segments are 25 s at
+most, so they always fit. A **transcription retry** with a Sarvam `STT_MODEL`
+therefore sends each stored segment through Sarvam again and joins the
+results; with any other `STT_MODEL` the segments are stitched into one WAV
+and transcribed in one call, with the whole recording as context.
+
+## Permission
+
+Users need the facility permission **`can_use_filly`**, through a role they
+hold in the facility's organization. The plugin registers it for the Doctor,
+Nurse, Staff, Admin, Facility Admin and Administrator roles, and checks it on
+every request, so removing it stops access at once. Each user also enables
+Filly in their user menu's **Filly** page.
 
 ## API
 
-| Method | Path | Auth |
+All routes are under `/api/scribe/` and need a Care token. A user sees
+only their own sessions (another user's session is 404).
+
+| Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/up` | none |
-| GET | `/api/v1/healthz` | none |
-| POST | `/api/v1/scribe/sessions` | CARE bearer |
-| POST | `/api/v1/scribe/sessions/{uuid}/token` | CARE bearer |
-| GET | `/api/v1/scribe_sessions/{id}` | scoped `mss_` token |
-| POST | `/api/v1/scribe_sessions/{id}/audio/segments` | scoped `mss_` token |
-| POST | `/api/v1/scribe_sessions/{id}/commit` | scoped `mss_` token |
-| POST | `/api/v1/scribe_sessions/{id}/retry` | scoped `mss_` token |
+| GET | `config/` | `{"enabled": true, "languages": [...]}`: whether both models are set, and the `LANGUAGES` list. |
+| POST | `sessions/` | Create: `{facility_id, fields?, language?, mode?}` → 201. |
+| GET | `sessions/{id}/` | Poll: 202 while working, 206 partial, 200 done or failed. |
+| POST | `sessions/{id}/audio/segments/` | Multipart `seq`, `segment`. |
+| POST | `sessions/{id}/commit/` | Start processing → 202. |
+| POST | `sessions/{id}/retry/` | `{"scope": "transcription"}` or `{"scope": "structuring", "transcript"?}` → 202. |
 
-## Documentation
+Errors are `{"detail": …}`, with a `code` where the frontend acts on it
+(e.g. `audio_upload_failed`, `session_expired`, `retry_limit_exceeded`).
+Sessions expire after 24 hours.
 
-- [Setup guide](docs/SETUP.md) — install, environment variables, CARE setup, troubleshooting
-- [Technical overview](docs/TECHNICAL.md) — architecture, data model, processing flow, jobs, security
+## Development
+
+```bash
+docker compose exec backend python manage.py test scribe --settings=config.settings.test --keepdb
+```
+
+```bash
+uvx ruff check src && uvx ruff format --check src
+```
+
+```bash
+node --test scripts/test-care-client.mjs
+```
+
+The last one checks the `care_filly_fe` client against mocked responses and
+needs that repository checked out next to this one.
+
+- [docs/SETUP.md](docs/SETUP.md): local setup and troubleshooting
+- [docs/TECHNICAL.md](docs/TECHNICAL.md): design, data model, processing

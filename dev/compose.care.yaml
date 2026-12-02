@@ -1,0 +1,40 @@
+# Runs this checkout as a plugin inside Care's local Docker stack, without
+# changing any file in Care. From the Care checkout:
+#
+#   export SCRIBE_PLUGIN_DIR=/absolute/path/to/this/checkout
+#   docker compose -f docker-compose.yaml -f docker-compose.local.yaml \
+#     -f "$SCRIBE_PLUGIN_DIR/dev/compose.care.yaml" up -d
+#
+# Both containers install the plugin in editable mode when they start, read
+# its settings from $SCRIBE_PLUGIN_DIR/.env (SCRIBE_*), and register it
+# through ADDITIONAL_PLUGS. Celery only reloads on changes under /app, so
+# restart it after changing the plugin: docker compose ... restart celery
+
+x-care-scribe: &care-scribe
+  volumes:
+    - ${SCRIBE_PLUGIN_DIR:?set SCRIBE_PLUGIN_DIR to the scribe_be checkout}:/plugins/scribe
+  env_file:
+    - path: ./docker/.local.env
+    - path: ${SCRIBE_PLUGIN_DIR}/.env
+      required: false
+  environment:
+    ADDITIONAL_PLUGS: '[{"name": "scribe", "package_name": "/plugins/scribe", "version": "", "configs": {}}]'
+
+services:
+  backend:
+    <<: *care-scribe
+    build:
+      args:
+        # The image build cannot see the mounted checkout.
+        ADDITIONAL_PLUGS: ""
+    entrypoint:
+      - bash
+      - -c
+      - pip install --quiet --editable /plugins/scribe && exec bash scripts/start-dev.sh
+
+  celery:
+    <<: *care-scribe
+    entrypoint:
+      - bash
+      - -c
+      - pip install --quiet --editable /plugins/scribe && exec bash scripts/celery-dev.sh
