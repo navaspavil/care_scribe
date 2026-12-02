@@ -54,7 +54,7 @@ class CareAuthentication(BaseAuthentication):
         parts = get_authorization_header(request).split()
         if len(parts) != 2 or parts[0].lower() != b"bearer":
             raise AuthenticationFailed()
-        if parts[1].startswith((b"mss_", b"msk_live_")):
+        if parts[1].startswith(b"mss_"):
             raise AuthenticationFailed()
         try:
             authorization = b" ".join(parts).decode("ascii")

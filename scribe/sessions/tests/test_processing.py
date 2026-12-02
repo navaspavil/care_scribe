@@ -6,7 +6,6 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
-from scribe.accounts.models import Account, ApiToken
 from scribe.sessions.models import (
     OutboxEvent,
     Output,
@@ -75,10 +74,7 @@ class ProcessingTests(TestCase):
         settings = override_settings(MEDIA_ROOT=self.directory.name)
         settings.enable()
         self.addCleanup(settings.disable)
-        account = Account.objects.create(name="Clinic")
-        token, unused_secret = ApiToken.issue(account)
         self.session = create_session(
-            token,
             {
                 "mode": "consultation",
                 "outputs": [
@@ -209,9 +205,7 @@ class ProcessingTests(TestCase):
                 process_run(run.pk)
 
     def test_targeted_dispatch_does_not_publish_other_runs(self):
-        other_session = Session.objects.create(
-            account=self.session.account, status="processing"
-        )
+        other_session = Session.objects.create(status="processing")
         other_run = ProcessingRun.objects.create(session=other_session, number=1)
         other_event = OutboxEvent.objects.create(run=other_run)
         publish = Mock()

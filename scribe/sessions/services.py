@@ -40,10 +40,8 @@ def check_expiry(session):
 
 
 @transaction.atomic
-def create_session(token, data):
+def create_session(data):
     session = Session.objects.create(
-        account_id=token.account_id,
-        api_token=token,
         mode=data["mode"],
         modality=data.get("modality", "pending"),
         language=data.get("language_hint"),

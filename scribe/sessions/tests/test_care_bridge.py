@@ -10,7 +10,6 @@ from django.urls import resolve
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from scribe.accounts.models import Account
 from scribe.sessions.models import CareSession, Session, Transcript
 from scribe.sessions.pipeline import OutputResult
 from scribe.sessions.processing import process_run
@@ -103,10 +102,6 @@ class CareBridgeTests(TestCase):
 )
 class AuthenticatedCareBridgeTests(TestCase):
     def setUp(self):
-        self.account = Account.objects.create(name="CARE")
-        self.settings_override = override_settings(CARE_ACCOUNT_ID=self.account.pk)
-        self.settings_override.enable()
-        self.addCleanup(self.settings_override.disable)
         self.user_id = str(uuid4())
         self.facility_id = str(uuid4())
         self.permissions = ["can_use_filly"]
@@ -144,12 +139,10 @@ class AuthenticatedCareBridgeTests(TestCase):
         self.assertNotIn("scribe_session_id", response.data)
         session = Session.objects.get(pk=response.data["medispeak_session_id"])
         self.assertEqual(session.language, "ta")
-        self.assertEqual(session.account_id, self.account.pk)
         self.assertEqual(
             list(session.outputs.values_list("output_type", flat=True)),
             ["transcript", "form"],
         )
-        self.assertIsNone(session.api_token)
         browser = APIClient()
         browser.credentials(HTTP_AUTHORIZATION=f"Bearer {response.data['token']}")
         self.assertEqual(
@@ -159,7 +152,7 @@ class AuthenticatedCareBridgeTests(TestCase):
         self.assertEqual(browser.post(ROOT, {}, format="json").status_code, 401)
         refreshed = self.client.post(f"{ROOT}/{response.data['session_id']}/token")
         self.assertEqual(refreshed.status_code, 200, refreshed.data)
-        other = Session.objects.create(account=self.account)
+        other = Session.objects.create()
         self.assertEqual(
             browser.get(f"/api/v1/scribe_sessions/{other.pk}").status_code, 404
         )
@@ -573,7 +566,7 @@ class AuthenticatedCareBridgeTests(TestCase):
         self.assertEqual(APIClient().post(ROOT, {}, format="json").status_code, 401)
         self.assertFalse(Session.objects.exists())
 
-    def test_refresh_checks_owner_permission_account_and_expiry(self):
+    def test_refresh_checks_owner_care_instance_permission_and_expiry(self):
         created = self.create().data
         url = f"{ROOT}/{created['session_id']}/token"
         owner = self.user_id
@@ -585,8 +578,7 @@ class AuthenticatedCareBridgeTests(TestCase):
         self.permissions = ["can_use_filly"]
         Session.objects.update(expires_at=timezone.now() - timedelta(seconds=1))
         self.assertEqual(self.client.post(url).status_code, 410)
-        self.account.active = False
-        self.account.save()
+        CareSession.objects.update(care_url="https://other-care.example")
         self.assertEqual(self.client.post(url).status_code, 404)
 
     def test_upstream_errors_are_sanitized(self):
@@ -610,13 +602,11 @@ class AuthenticatedCareBridgeTests(TestCase):
         self.assertEqual(self.create().status_code, 503)
         self.assertFalse(CareSession.objects.exists())
 
-    def test_invalid_payload_and_missing_account(self):
+    def test_invalid_payload(self):
         for data in (
             {"facility_id": "../other"},
             {"language": "en"},
             {"fields": [{"key": "x", "type": "unknown"}]},
         ):
             self.assertEqual(self.create(**data).status_code, 422)
-        with override_settings(CARE_ACCOUNT_ID=0):
-            self.assertEqual(self.create().status_code, 503)
         self.assertFalse(Session.objects.exists())

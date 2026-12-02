@@ -114,7 +114,6 @@ CELERY_BEAT_SCHEDULE = {
 }
 SCRIBE_PIPELINE_BACKEND = "scribe.sessions.pipeline.LiteLLMPipeline"
 CARE_API_URL = env("CARE_API_URL", default="")
-CARE_ACCOUNT_ID = env.int("CARE_ACCOUNT_ID", default=0)
 CORS_ALLOWED_ORIGINS = env.list("CORS_ALLOWED_ORIGINS", default=[])
 CORS_URLS_REGEX = r"^/api/"
 CORS_ALLOW_HEADERS = ["authorization", "content-type", "accept", "idempotency-key"]

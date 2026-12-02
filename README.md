@@ -49,6 +49,7 @@ make down              # keeps db, redis, and audio volumes
 | Method | Path | Auth |
 | --- | --- | --- |
 | GET | `/up` | none |
+| GET | `/api/v1/healthz` | none |
 | POST | `/api/v1/scribe/sessions` | CARE bearer |
 | POST | `/api/v1/scribe/sessions/{uuid}/token` | CARE bearer |
 | GET | `/api/v1/scribe_sessions/{id}` | scoped `mss_` token |

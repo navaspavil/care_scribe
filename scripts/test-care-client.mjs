@@ -36,6 +36,27 @@ window.__CARE_PLUGIN_RUNTIME__ = {
 const json = (value, status = 200) =>
     new Response(JSON.stringify(value), { status });
 
+test("availability check calls Scribe health and fails closed", async () => {
+    globalThis.fetch = async (url) => {
+        assert.equal(url, "https://scribe.example/api/v1/healthz");
+        return json({ ok: true });
+    };
+    assert.deepEqual(await api.ensureFillyBackendAvailable(), { ok: true });
+    for (const failure of [
+        async () => json({ ok: false }),
+        async () => json({}, 503),
+        async () => {
+            throw new TypeError("Failed to fetch");
+        },
+    ]) {
+        globalThis.fetch = failure;
+        await assert.rejects(api.ensureFillyBackendAvailable(), {
+            name: "Error",
+            code: "backend_unavailable",
+        });
+    }
+});
+
 test("runtime Scribe configuration routes creation with CARE credentials", async () => {
     globalThis.fetch = async (url, init) => {
         assert.equal(url, "https://scribe.example/api/v1/scribe/sessions");

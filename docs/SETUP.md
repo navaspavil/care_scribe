@@ -61,7 +61,6 @@ Optional cost reporting (all rates must share one currency): `STT_PRICE_PER_MINU
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `CARE_API_URL` | empty | CARE core origin, e.g. `http://localhost:9000` |
-| `CARE_ACCOUNT_ID` | `0` | Active Scribe account that owns CARE sessions |
 | `CARE_REQUIRED_PERMISSION` | `can_use_filly` | Facility permission required to start a session |
 | `CORS_ALLOWED_ORIGINS` | empty | Frontend origins, e.g. `http://localhost:4000` |
 
@@ -69,17 +68,10 @@ CORS applies under `/api/` only.
 
 ## CARE integration setup
 
-1. Create a Scribe account and note its ID:
-   ```sh
-   docker compose exec backend python manage.py issue_api_token --new-account 'Local Clinic'
-   ```
-   The secret (`msk_live_…`) is printed once. Set `CARE_ACCOUNT_ID` to the account ID.
-2. Set `CARE_API_URL` and `CORS_ALLOWED_ORIGINS` in `.env.care`.
-3. Ensure the `can_use_filly` permission exists in CARE and is granted to the clinician's role. CARE's permission sync deletes unregistered permissions; restore it with:
-   ```sh
-   ./scripts/restore-care-permission.sh
-   ```
-   Configurable via `CARE_BACKEND_CONTAINER` (default `care-backend-1`), `CARE_REQUIRED_PERMISSION`, `CARE_SCRIBE_ROLE_MATCH` (default `Scribe`).
+Scribe serves only CARE: there are no Scribe accounts or API keys to create.
+
+1. Set `CARE_API_URL` and `CORS_ALLOWED_ORIGINS` in `.env.care`.
+2. Grant clinicians the `can_use_filly` permission in CARE, through a role they hold on the facility. Scribe checks it with CARE when a session is created and on every token refresh, and refuses with 403 without it. Set `CARE_REQUIRED_PERMISSION` to require a different permission.
 
 ## Running natively
 
@@ -117,5 +109,5 @@ docker compose exec -e EXTRACTION_MAX_COMPLETION_TOKENS=4096 backend \
 - **Port already in use** — override `SCRIBE_PORT`, `POSTGRES_PORT`, or `REDIS_PORT`.
 - **Nothing processes after commit** — the `scheduler` (Celery Beat) container is not running; it dispatches the segment and outbox relays.
 - **`pipeline_not_configured`** — the selected STT or extraction stage has no model/credentials.
-- **CARE 403 on session create** — the user lacks `can_use_filly` on the facility, or `CARE_ACCOUNT_ID` points at an inactive account.
+- **CARE 403 on session create** — the user lacks `can_use_filly` on the facility, or the CARE access token is invalid or expired (CARE answers those with 403).
 - **Worker runs stale code** — restart the `worker` container; Celery does not autoreload.

@@ -7,7 +7,6 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import close_old_connections, connections
 from django.test import TransactionTestCase, override_settings
 
-from scribe.accounts.models import Account, ApiToken
 from scribe.sessions.api.errors import SessionError
 from scribe.sessions.models import OutboxEvent, ProcessingRun, Transcript
 from scribe.sessions.processing import process_run
@@ -37,10 +36,8 @@ class ConcurrencyTests(TransactionTestCase):
         settings = override_settings(MEDIA_ROOT=self.directory.name)
         settings.enable()
         self.addCleanup(settings.disable)
-        account = Account.objects.create(name="Concurrency clinic")
-        self.token, self.secret = ApiToken.issue(account)
         self.session = create_session(
-            self.token, {"mode": "consultation", "outputs": [{"type": "transcript"}]}
+            {"mode": "consultation", "outputs": [{"type": "transcript"}]}
         )
 
     def test_concurrent_commits_create_one_run(self):

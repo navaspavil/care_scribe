@@ -3,7 +3,6 @@ from rest_framework.parsers import JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from scribe.accounts.authentication import BearerAuthentication
 from scribe.sessions.api.errors import SessionError, handle_exception
 from scribe.sessions.api.serializers import serialize_session
 from scribe.sessions.models import CareSession, Session
@@ -15,10 +14,11 @@ from scribe.sessions.services import (
     retry_structuring,
     store_part,
 )
+from scribe.sessions.tokens import SessionTokenAuthentication
 
 
 class SessionAPIView(APIView):
-    authentication_classes = [BearerAuthentication]
+    authentication_classes = [SessionTokenAuthentication]
     parser_classes = [JSONParser]
 
     def get_exception_handler(self):
@@ -33,7 +33,7 @@ class SessionAPIView(APIView):
         session = (
             Session.objects.select_related("transcript")
             .prefetch_related("outputs", "audio_segments")
-            .filter(pk=session_id, account_id=principal.account_id)
+            .filter(pk=session_id)
             .first()
         )
         if session is None:

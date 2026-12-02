@@ -2,7 +2,7 @@ from tempfile import TemporaryDirectory
 
 from django.conf import settings
 from django.core.files.base import ContentFile
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, override_settings
 
 from scribe.core.storage import PrivateFileSystemStorage
 
@@ -15,6 +15,18 @@ class FoundationTests(SimpleTestCase):
 
     def test_health_rejects_post(self):
         self.assertEqual(self.client.post("/up").status_code, 405)
+
+    @override_settings(CORS_ALLOWED_ORIGINS=["http://care.example"])
+    def test_api_health_is_readable_cross_origin(self):
+        response = self.client.get(
+            "/api/v1/healthz", headers={"Origin": "http://care.example"}
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"ok": True})
+        self.assertEqual(
+            response.headers["Access-Control-Allow-Origin"], "http://care.example"
+        )
+        self.assertEqual(self.client.post("/api/v1/healthz").status_code, 405)
 
     def test_local_storage_preserves_bytes_without_public_urls(self):
         with TemporaryDirectory() as directory:

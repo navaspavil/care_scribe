@@ -15,7 +15,6 @@ from django.conf import settings
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import SimpleTestCase, TestCase, override_settings
 
-from scribe.accounts.models import Account, ApiToken
 from scribe.sessions.pipeline import (
     LiteLLMPipeline,
     PipelineNotConfigured,
@@ -498,10 +497,7 @@ class ProviderWorkerTests(ProviderSDKMixin, TestCase):
         override = override_settings(MEDIA_ROOT=directory.name)
         override.enable()
         self.addCleanup(override.disable)
-        account = Account.objects.create(name="Synthetic test account")
-        token, unused_secret = ApiToken.issue(account)
         self.session = create_session(
-            token,
             {
                 "mode": "consultation",
                 "outputs": [{"type": "transcript"}, FORM, {"type": "note"}],

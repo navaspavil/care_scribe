@@ -10,8 +10,6 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from scribe.accounts.authentication import mint_session_token
-from scribe.accounts.models import Account, ApiToken
 from scribe.sessions.models import (
     AudioSegment,
     FullRecording,
@@ -28,6 +26,7 @@ from scribe.sessions.services import (
     store_part,
 )
 from scribe.sessions.streaming import claim_segment, dispatch_segments, finish_segment
+from scribe.sessions.tokens import mint_session_token
 
 
 def wav_bytes(samples, rate=16000):
@@ -74,11 +73,8 @@ class FullRecordingTests(TestCase):
         override = override_settings(MEDIA_ROOT=directory.name)
         override.enable()
         self.addCleanup(override.disable)
-        self.account = Account.objects.create(name="Synthetic retry clinic")
-        token, unused_secret = ApiToken.issue(self.account)
         self.client = APIClient()
         self.session = create_session(
-            token,
             {
                 "mode": "consultation",
                 "outputs": [{"type": "transcript"}, {"type": "note"}],
@@ -285,10 +281,7 @@ class FullRecordingTests(TestCase):
             process_run(self.session.runs.latest("number").pk)
         self.assertEqual(self.retry("fourth").status_code, 429)
         self.assertEqual(self.session.runs.count(), 3)
-        foreign = Account.objects.create(name="Foreign clinic")
-        secret, unused_expiry = mint_session_token(
-            Session.objects.create(account=foreign)
-        )
+        secret, unused_expiry = mint_session_token(Session.objects.create())
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {secret}")
         self.assertEqual(self.retry().status_code, 404)
         self.client.credentials()

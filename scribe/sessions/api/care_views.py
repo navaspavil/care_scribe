@@ -3,8 +3,6 @@ from django.db import transaction
 from rest_framework import serializers
 from rest_framework.response import Response
 
-from scribe.accounts.authentication import mint_session_token
-from scribe.accounts.models import Account
 from scribe.sessions.api.errors import SessionError
 from scribe.sessions.api.serializers import (
     CreateSessionSerializer,
@@ -12,8 +10,9 @@ from scribe.sessions.api.serializers import (
 )
 from scribe.sessions.api.views import SessionAPIView
 from scribe.sessions.care import CareAuthentication, require_facility
-from scribe.sessions.models import CareSession, Output, Session
-from scribe.sessions.services import check_expiry
+from scribe.sessions.models import CareSession
+from scribe.sessions.services import check_expiry, create_session
+from scribe.sessions.tokens import mint_session_token
 
 
 class CareCreateSerializer(serializers.Serializer):
@@ -44,25 +43,7 @@ class CareSessionCollection(SessionAPIView):
         serializer = CreateSessionSerializer(data=payload)
         serializer.is_valid(raise_exception=True)
         with transaction.atomic():
-            account = Account.objects.filter(
-                pk=settings.CARE_ACCOUNT_ID, active=True
-            ).first()
-            if account is None:
-                raise SessionError("CARE account is not configured", status=503)
-            session = Session.objects.create(
-                account=account,
-                mode=data["mode"],
-                modality="audio",
-                language=payload.get("language_hint"),
-            )
-            Output.objects.bulk_create(
-                [
-                    Output(
-                        session=session, output_type=output["type"], declaration=output
-                    )
-                    for output in serializer.validated_data["outputs"]
-                ]
-            )
+            session = create_session(serializer.validated_data)
             binding = CareSession.objects.create(
                 session=session,
                 care_url=settings.CARE_API_URL.rstrip("/"),
@@ -87,13 +68,11 @@ class CareSessionToken(SessionAPIView):
 
     def post(self, request, session_id):
         binding = (
-            CareSession.objects.select_related("session__account")
+            CareSession.objects.select_related("session")
             .filter(
                 pk=session_id,
                 user_id=request.user.user_id,
                 care_url=settings.CARE_API_URL.rstrip("/"),
-                session__account_id=settings.CARE_ACCOUNT_ID,
-                session__account__active=True,
             )
             .first()
         )

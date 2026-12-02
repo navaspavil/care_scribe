@@ -23,10 +23,6 @@ class Session(models.Model):
         FAILED = "failed"
         EXPIRED = "expired"
 
-    account = models.ForeignKey("accounts.Account", on_delete=models.PROTECT)
-    api_token = models.ForeignKey(
-        "accounts.ApiToken", null=True, on_delete=models.SET_NULL
-    )
     status = models.CharField(max_length=16, choices=Status, default=Status.CREATED)
     mode = models.CharField(max_length=16, default="consultation")
     modality = models.CharField(max_length=16, default="pending")
@@ -255,22 +251,3 @@ class UsageEvent(models.Model):
 
     def __str__(self):
         return f"Usage event {self.pk} ({self.function})"
-
-
-class IdempotencyRecord(models.Model):
-    token = models.ForeignKey("accounts.ApiToken", on_delete=models.CASCADE)
-    key = models.CharField(max_length=255)
-    fingerprint = models.CharField(max_length=64)
-    response = models.JSONField(null=True)
-    status_code = models.PositiveSmallIntegerField(null=True)
-    expires_at = models.DateTimeField(default=session_expiry)
-
-    class Meta:
-        constraints = [
-            models.UniqueConstraint(
-                fields=["token", "key"], name="unique_token_idempotency_key"
-            )
-        ]
-
-    def __str__(self):
-        return f"Idempotency record {self.pk}"

@@ -8,11 +8,10 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from scribe.accounts.authentication import mint_session_token
-from scribe.accounts.models import Account, ApiToken
 from scribe.sessions.api.serializers import CreateSessionSerializer
 from scribe.sessions.models import AudioSegment, OutboxEvent, Session, UsageEvent
 from scribe.sessions.services import create_session
+from scribe.sessions.tokens import mint_session_token
 
 ROOT = "/api/v1/scribe_sessions"
 
@@ -24,8 +23,6 @@ class SessionAPITests(TestCase):
         self.storage_settings = override_settings(MEDIA_ROOT=self.directory.name)
         self.storage_settings.enable()
         self.addCleanup(self.storage_settings.disable)
-        self.account = Account.objects.create(name="Clinic")
-        self.token, self.account_secret = ApiToken.issue(self.account)
         self.client = APIClient()
 
     def create(self, **kwargs):
@@ -33,7 +30,7 @@ class SessionAPITests(TestCase):
             data={"outputs": [{"type": "transcript"}], **kwargs}
         )
         serializer.is_valid(raise_exception=True)
-        session = create_session(self.token, serializer.validated_data)
+        session = create_session(serializer.validated_data)
         secret, unused_expiry = mint_session_token(session)
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {secret}")
         return session.pk
@@ -80,7 +77,7 @@ class SessionAPITests(TestCase):
         )
         self.assertEqual(self.upload(session_id).status_code, 409)
 
-    def test_scoped_access_and_account_tokens_rejected(self):
+    def test_scoped_access_and_other_tokens_rejected(self):
         other_session_id = self.create()
         session_id = self.create()
         self.assertEqual(self.client.get(f"{ROOT}/{session_id}").status_code, 202)
@@ -92,12 +89,9 @@ class SessionAPITests(TestCase):
         ):
             method = "get" if path == f"{ROOT}/{other_session_id}" else "post"
             self.assertEqual(getattr(self.client, method)(path).status_code, 404)
-        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {self.account_secret}")
+        self.client.credentials(HTTP_AUTHORIZATION="Bearer msk_live_retired")
         self.assertEqual(self.client.get(f"{ROOT}/{session_id}").status_code, 401)
-        foreign = Session.objects.create(
-            account=Account.objects.create(name="Other clinic")
-        )
-        secret, unused_expiry = mint_session_token(foreign)
+        secret, unused_expiry = mint_session_token(Session.objects.create())
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {secret}")
         self.assertEqual(self.client.get(f"{ROOT}/{session_id}").status_code, 404)
         response = APIClient().get(f"{ROOT}/{session_id}")
@@ -137,20 +131,19 @@ class SessionAPITests(TestCase):
                 self.client.get(f"{ROOT}/{session_id}").status_code, http_status
             )
 
-    def test_invalid_expired_and_inactive_account_tokens_are_empty_401(self):
+    def test_invalid_and_expired_tokens_are_empty_401(self):
         session_id = self.create()
         secret, unused_expiry = mint_session_token(Session.objects.get(pk=session_id))
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {secret}broken")
-        self.assertEqual(self.client.get(f"{ROOT}/{session_id}").status_code, 401)
+        response = self.client.get(f"{ROOT}/{session_id}")
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.content, b"")
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {secret}")
         with patch(
-            "scribe.accounts.authentication.timezone.now",
+            "scribe.sessions.tokens.timezone.now",
             return_value=timezone.now() + timedelta(minutes=16),
         ):
-            self.assertEqual(self.client.get(f"{ROOT}/{session_id}").status_code, 401)
-        self.account.active = False
-        self.account.save()
-        response = self.client.get(f"{ROOT}/{session_id}")
+            response = self.client.get(f"{ROOT}/{session_id}")
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.content, b"")
 

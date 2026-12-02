@@ -8,8 +8,6 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from scribe.accounts.authentication import mint_session_token
-from scribe.accounts.models import Account, ApiToken
 from scribe.sessions.api.errors import SessionError
 from scribe.sessions.models import AudioChunk, AudioSegment, Session
 from scribe.sessions.pipeline import OutputResult, TranscriptResult
@@ -21,6 +19,7 @@ from scribe.sessions.streaming import (
     finish_segment,
     process_segment,
 )
+from scribe.sessions.tokens import mint_session_token
 
 ROOT = "/api/v1/scribe_sessions"
 
@@ -46,10 +45,8 @@ class StreamingAPITests(TestCase):
         override = override_settings(MEDIA_ROOT=directory.name)
         override.enable()
         self.addCleanup(override.disable)
-        account = Account.objects.create(name="Synthetic stream clinic")
-        token, unused_secret = ApiToken.issue(account)
         self.session = create_session(
-            token, {"mode": "consultation", "outputs": [{"type": "transcript"}]}
+            {"mode": "consultation", "outputs": [{"type": "transcript"}]}
         )
         secret, unused_expiry = mint_session_token(self.session)
         self.client = APIClient()
@@ -444,10 +441,7 @@ class StreamingAPITests(TestCase):
             ).status_code,
             200,
         )
-        foreign = Account.objects.create(name="Other account")
-        secret, unused_expiry = mint_session_token(
-            Session.objects.create(account=foreign)
-        )
+        secret, unused_expiry = mint_session_token(Session.objects.create())
         browser.credentials(HTTP_AUTHORIZATION=f"Bearer {secret}")
         self.assertEqual(browser.get(self.url).status_code, 404)
         self.assertEqual(browser.post(f"{self.url}/audio/segments").status_code, 404)

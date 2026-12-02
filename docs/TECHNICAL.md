@@ -25,17 +25,17 @@ HTTP is WSGI only — Django `runserver` locally, Gunicorn in the image. There a
 
 | App | Responsibility |
 | --- | --- |
-| `scribe.accounts` | Accounts, hashed API tokens, bearer authentication, admin |
 | `scribe.core` | Private storage backend, `/up` liveness, infrastructure probe task |
-| `scribe.sessions` | Sessions, audio, transcripts, outputs, processing runs, CARE binding |
+| `scribe.sessions` | Sessions, audio, transcripts, outputs, processing runs, CARE binding and authentication, scoped session tokens |
+| `scribe.accounts` | Retired. Holds only the migrations that drop the old account and API-token tables; remove once every database has applied them |
+
+Scribe serves only CARE. There are no tenant accounts or account API keys: each session is owned by the CARE user, facility, and CARE instance recorded in its `CareSession`.
 
 ## Data model
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `Account` | Root entity | Tenant that owns sessions and tokens: `name`, `active`. |
-| `ApiToken` | FK → `Account` | Account credential with optional user, SHA-256 `digest`, `active`, `expires_at`. Secrets use the `msk_live_` prefix and are shown once. |
-| `Session` | FK → `Account`, optional FK → `ApiToken` | One recording workflow: `status`, `mode`, `modality`, `language`, transcription source, timestamps, 24h expiry. |
+| `Session` | Root entity | One recording workflow: `status`, `mode`, `modality`, `language`, transcription source, timestamps, 24h expiry. |
 | `CareSession` | One-to-one → `Session` | CARE binding. UUID primary key is the public CARE session ID; stores CARE URL, user UUID, facility UUID. |
 | `AudioPart` | Abstract base | Shared audio fields: bytes, filename, MIME type, size, digest, timestamp. |
 | `AudioChunk` | FK → `Session`, extends `AudioPart` | Replaceable byte chunk, unique `(session, seq)`, plus `final`. |
@@ -46,7 +46,6 @@ HTTP is WSGI only — Django `runserver` locally, Gunicorn in the image. There a
 | `ProcessingRun` | FK → `Session` | One processing attempt: run number, status, lease, attempts, error, optional `previous_result`. Constraints enforce unique run numbers and one active run per session. |
 | `OutboxEvent` | One-to-one → `ProcessingRun` | Durable dispatch record: dispatch timing and delivery count. |
 | `UsageEvent` | Optional FK → `ProcessingRun` | Provider usage: function, provider, model, token/audio counts, cost. |
-| `IdempotencyRecord` | Standalone | Replay protection: token/key, request fingerprint, stored response and status, expiry. |
 
 ## Processing flow
 
@@ -67,6 +66,7 @@ All routes are WSGI HTTP; there are no WebSocket endpoints.
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
 | GET/HEAD | `/up` | none | Liveness |
+| GET/HEAD | `/api/v1/healthz` | none | Availability check for the CARE plugin; returns `{"ok": true}` and, unlike `/up`, sends CORS headers |
 | POST | `/api/v1/scribe/sessions` | CARE bearer | Create CARE-bound session + scoped token |
 | POST | `/api/v1/scribe/sessions/{session_id}/token` | CARE bearer | Re-validate binding and mint a fresh scoped token |
 | GET | `/api/v1/scribe_sessions/{session_id}` | scoped `mss_` | Session, transcript, segments, outputs, usage |
@@ -76,13 +76,12 @@ All routes are WSGI HTTP; there are no WebSocket endpoints.
 
 `{session_id}` is the `CareSession` UUID on `/scribe/sessions/…` routes and the numeric `Session` ID on `/scribe_sessions/…` routes. Create returns `session_id` (UUID binding), `medispeak_session_id` (numeric), `expires_at`, `token`, and `token_expires_at`.
 
-DRF defaults to `IsAuthenticated` with no default authentication class; every view picks CARE or Scribe bearer authentication explicitly. Mutating requests accept an `Idempotency-Key` header.
+DRF defaults to `IsAuthenticated` with no default authentication class; every view picks CARE or scoped-token authentication explicitly.
 
 ## Authentication
 
 - **CARE bearer** — forwarded only to `CARE_API_URL`, calling `/api/v1/users/getcurrentuser/` for identity and `/api/v1/facility/{facility_id}/` for permissions. Redirects are not followed, the timeout is 10s, Scribe tokens are rejected on these routes, and CARE access tokens are never stored. Missing configuration or access fails closed.
-- **Scoped `mss_` token** — signed, bound to one session, valid up to 15 minutes or session expiry, whichever is sooner. Used for upload, commit, poll, and retry.
-- **`msk_live_` API token** — account credential stored as a SHA-256 digest, managed through `issue_api_token` and Django admin (which can deactivate or expire tokens).
+- **Scoped `mss_` token** — signed, bound to one session, valid up to 15 minutes or session expiry, whichever is sooner. Used for upload, commit, poll, and retry, so recording never waits on a CARE round trip. It is minted only after CARE checks, and refreshed only for the same CARE user and instance after `can_use_filly` is checked again, so revoking that permission in CARE cuts access within 15 minutes.
 
 ## Background jobs
 
