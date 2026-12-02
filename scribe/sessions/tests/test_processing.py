@@ -26,6 +26,7 @@ from scribe.sessions.services import (
     commit_session,
     create_session,
     retry_full_recording,
+    retry_structuring,
     store_audio,
 )
 
@@ -190,6 +191,34 @@ class ProcessingTests(TestCase):
         process_run(self.run.pk)
         OutboxEvent.objects.filter(pk=event.pk).update(available_at=timezone.now())
         self.assertEqual(dispatch_outbox(publisher), 0)
+
+    def test_retries_dispatch_after_commit(self):
+        process_run(self.run.pk)
+        for retry in (retry_structuring, retry_full_recording):
+            with self.subTest(retry=retry.__name__):
+                with (
+                    patch(
+                        "scribe.sessions.tasks.process_session_run.apply_async"
+                    ) as publish,
+                    self.captureOnCommitCallbacks(execute=True),
+                ):
+                    retry(self.session.pk)
+                    publish.assert_not_called()
+                run = self.session.runs.latest("number")
+                publish.assert_called_once_with(args=[run.pk], retry=False)
+                process_run(run.pk)
+
+    def test_targeted_dispatch_does_not_publish_other_runs(self):
+        other_session = Session.objects.create(
+            account=self.session.account, status="processing"
+        )
+        other_run = ProcessingRun.objects.create(session=other_session, number=1)
+        other_event = OutboxEvent.objects.create(run=other_run)
+        publish = Mock()
+        self.assertEqual(dispatch_outbox(publish, run_id=self.run.pk), 1)
+        publish.assert_called_once_with(self.run.pk)
+        other_event.refresh_from_db()
+        self.assertEqual(other_event.deliveries, 0)
 
     @override_settings(
         SCRIBE_PIPELINE_BACKEND="scribe.sessions.pipeline.LiteLLMPipeline",

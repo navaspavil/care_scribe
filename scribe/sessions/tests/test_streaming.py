@@ -3,6 +3,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import transaction
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -12,7 +13,7 @@ from scribe.accounts.models import Account, ApiToken
 from scribe.sessions.api.errors import SessionError
 from scribe.sessions.models import AudioChunk, AudioSegment, Session
 from scribe.sessions.pipeline import OutputResult, TranscriptResult
-from scribe.sessions.processing import process_run
+from scribe.sessions.processing import defer_for_segments, process_run
 from scribe.sessions.services import create_session, store_audio, store_part
 from scribe.sessions.streaming import (
     claim_segment,
@@ -103,6 +104,68 @@ class StreamingAPITests(TestCase):
         self.assertEqual(self.upload("segments", 0).data, {"received": 0})
         self.assertEqual(self.client.post(f"{self.url}/commit").status_code, 202)
 
+    def test_upload_and_commit_dispatch_only_after_commit(self):
+        with (
+            patch(
+                "scribe.sessions.tasks.transcribe_segment.apply_async"
+            ) as segment_job,
+            patch("scribe.sessions.tasks.process_session_run.apply_async") as run_job,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            self.upload("segments", 0)
+            self.client.post(f"{self.url}/commit")
+            segment_job.assert_not_called()
+            run_job.assert_not_called()
+        segment_job.assert_called_once_with(
+            args=[self.session.audio_segments.get().pk], retry=False
+        )
+        run_job.assert_called_once_with(args=[self.session.runs.get().pk], retry=False)
+
+    def test_rolled_back_upload_does_not_dispatch(self):
+        with (
+            patch("scribe.sessions.tasks.transcribe_segment.apply_async") as publish,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            with transaction.atomic():
+                self.upload("segments", 0)
+                transaction.set_rollback(True)
+        publish.assert_not_called()
+        self.assertFalse(self.session.audio_segments.exists())
+
+    def test_targeted_dispatch_does_not_publish_other_segments(self):
+        self.upload("segments", 0)
+        with (
+            patch("scribe.sessions.tasks.transcribe_segment.apply_async") as publish,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            self.upload("segments", 1)
+        publish.assert_called_once_with(
+            args=[self.session.audio_segments.get(seq=1).pk], retry=False
+        )
+        self.assertEqual(self.session.audio_segments.get(seq=0).deliveries, 0)
+
+    def test_immediate_publish_failure_keeps_recovery_work(self):
+        with (
+            patch(
+                "scribe.sessions.tasks.transcribe_segment.apply_async",
+                side_effect=ConnectionError,
+            ),
+            patch(
+                "scribe.sessions.tasks.process_session_run.apply_async",
+                side_effect=ConnectionError,
+            ),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            self.assertEqual(self.upload("segments", 0).status_code, 200)
+            self.assertEqual(self.client.post(f"{self.url}/commit").status_code, 202)
+        segment = self.session.audio_segments.get()
+        run = self.session.runs.get()
+        self.assertEqual(segment.status, "pending")
+        self.assertEqual(run.status, "pending")
+        self.assertIsNone(run.event.last_published_at)
+        self.assertGreater(segment.available_at, timezone.now())
+        self.assertGreater(run.event.available_at, timezone.now())
+
     def test_live_transcript_is_ordered_and_not_persisted_until_settlement(self):
         self.upload("segments", 5, b"later")
         self.upload("segments", 0, b"first")
@@ -132,6 +195,101 @@ class StreamingAPITests(TestCase):
         self.assertEqual(
             self.client.get(self.url).data["segments"][0]["status"], "done"
         )
+
+    def test_only_last_segment_wakes_deferred_run_after_commit(self):
+        self.upload("segments", 0, b"first")
+        self.upload("segments", 1, b"last")
+        self.client.post(f"{self.url}/commit")
+        run = self.session.runs.get()
+        process_run(run.pk)
+        first, last = list(self.session.audio_segments.all())
+        with (
+            patch("scribe.sessions.tasks.process_session_run.apply_async") as publish,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            process_segment(first.pk)
+        publish.assert_not_called()
+        with (
+            patch("scribe.sessions.tasks.process_session_run.apply_async") as publish,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            process_segment(last.pk)
+            self.assertLessEqual(run.event.available_at, timezone.now())
+            publish.assert_not_called()
+        publish.assert_called_once_with(args=[run.pk], retry=False)
+        process_run(run.pk)
+        self.session.refresh_from_db()
+        self.assertEqual(self.session.status, "completed")
+
+    def test_last_failed_segment_wakes_deferred_run(self):
+        self.upload("segments", 0, b"fail")
+        self.client.post(f"{self.url}/commit")
+        run = self.session.runs.get()
+        process_run(run.pk)
+        with (
+            patch("scribe.sessions.tasks.process_session_run.apply_async") as publish,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            process_segment(self.session.audio_segments.get().pk)
+        publish.assert_called_once_with(args=[run.pk], retry=False)
+        process_run(run.pk)
+        self.session.refresh_from_db()
+        self.assertEqual(self.session.status, "failed")
+
+    def test_exhausted_segment_wakes_deferred_run(self):
+        self.upload("segments", 0)
+        self.client.post(f"{self.url}/commit")
+        run = self.session.runs.get()
+        process_run(run.pk)
+        segment = self.session.audio_segments.get()
+        AudioSegment.objects.filter(pk=segment.pk).update(attempts=3)
+        with (
+            patch("scribe.sessions.tasks.process_session_run.apply_async") as publish,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            self.assertIsNone(claim_segment(segment.pk))
+        publish.assert_called_once_with(args=[run.pk], retry=False)
+
+    def test_failed_wakeup_publish_remains_recoverable(self):
+        self.upload("segments", 0)
+        self.client.post(f"{self.url}/commit")
+        run = self.session.runs.get()
+        process_run(run.pk)
+        with (
+            patch(
+                "scribe.sessions.tasks.process_session_run.apply_async",
+                side_effect=ConnectionError,
+            ),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            process_segment(self.session.audio_segments.get().pk)
+        run.refresh_from_db()
+        self.assertEqual(run.status, "pending")
+        self.assertGreater(run.event.available_at, timezone.now())
+        self.assertIsNone(run.event.last_published_at)
+
+    def test_segment_finishing_before_deferral_is_not_missed(self):
+        self.upload("segments", 0, b"last")
+        self.client.post(f"{self.url}/commit")
+        run = self.session.runs.get()
+
+        def finish_then_defer(claimed):
+            process_segment(self.session.audio_segments.get().pk)
+            defer_for_segments(claimed)
+
+        with (
+            patch(
+                "scribe.sessions.processing.defer_for_segments",
+                side_effect=finish_then_defer,
+            ),
+            patch("scribe.sessions.tasks.process_session_run.apply_async") as publish,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            process_run(run.pk)
+        publish.assert_called_once_with(args=[run.pk], retry=False)
+        process_run(run.pk)
+        self.session.refresh_from_db()
+        self.assertEqual(self.session.status, "completed")
 
     def test_segment_precedence_and_retry_never_retranscribes_segments(self):
         store_audio(

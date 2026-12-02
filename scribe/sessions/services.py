@@ -105,6 +105,8 @@ def store_audio(session_id, upload):
 
 @transaction.atomic
 def commit_session(session_id, *, initial_only=False):
+    from scribe.sessions.tasks import schedule_run, schedule_segment
+
     session = Session.objects.select_for_update().get(pk=session_id)
     check_expiry(session)
     if initial_only and session.status not in {"created", "uploading"}:
@@ -130,6 +132,11 @@ def commit_session(session_id, *, initial_only=False):
     OutboxEvent.objects.create(run=run)
     session.status = Session.Status.PROCESSING
     session.save(update_fields=["status", "updated_at"])
+    for segment_id in session.audio_segments.filter(
+        status=AudioSegment.Status.PENDING
+    ).values_list("pk", flat=True):
+        schedule_segment(segment_id)
+    schedule_run(run.pk)
     return session
 
 
@@ -144,6 +151,7 @@ def has_audio(session):
 @transaction.atomic
 def retry_full_recording(session_id):
     from scribe.sessions.api.serializers import serialize_session
+    from scribe.sessions.tasks import schedule_run
 
     session = Session.objects.select_for_update().get(pk=session_id)
     if session.status not in {"completed", "partial", "failed"}:
@@ -197,12 +205,14 @@ def retry_full_recording(session_id):
     )
     Transcript.objects.filter(session=session).delete()
     OutboxEvent.objects.create(run=run)
+    schedule_run(run.pk)
     return Session.objects.get(pk=session.pk)
 
 
 @transaction.atomic
 def retry_structuring(session_id, *, transcript=None):
     from scribe.sessions.api.serializers import serialize_session
+    from scribe.sessions.tasks import schedule_run
 
     session = Session.objects.select_for_update().get(pk=session_id)
     if session.status not in {"completed", "partial", "failed"}:
@@ -237,6 +247,7 @@ def retry_structuring(session_id, *, transcript=None):
     session.status = Session.Status.PROCESSING
     session.save(update_fields=["status", "updated_at"])
     OutboxEvent.objects.create(run=run)
+    schedule_run(run.pk)
     return Session.objects.get(pk=session.pk)
 
 
@@ -248,6 +259,8 @@ def delete_replaced_blob(storage, name):
 
 
 def store_part(session_id, upload, seq, *, segment=False, final=False):
+    from scribe.sessions.tasks import schedule_segment
+
     if upload is None or not hasattr(upload, "chunks"):
         raise SessionError("Audio part file is required")
     content_type = (upload.content_type or "").split(";")[0].strip().lower()
@@ -319,6 +332,8 @@ def store_part(session_id, upload, seq, *, segment=False, final=False):
             session.modality = "audio"
             session.status = Session.Status.UPLOADING
             session.save(update_fields=["modality", "status", "updated_at"])
+            if segment:
+                schedule_segment(attachment.pk)
             return attachment
     except Exception:
         if new_name:

@@ -10,6 +10,7 @@ from django.test import TransactionTestCase, override_settings
 from scribe.accounts.models import Account, ApiToken
 from scribe.sessions.api.errors import SessionError
 from scribe.sessions.models import OutboxEvent, ProcessingRun, Transcript
+from scribe.sessions.processing import process_run
 from scribe.sessions.services import (
     commit_session,
     create_session,
@@ -18,10 +19,19 @@ from scribe.sessions.services import (
     store_audio,
     store_part,
 )
+from scribe.sessions.streaming import claim_segment, finish_segment
 
 
 class ConcurrencyTests(TransactionTestCase):
     def setUp(self):
+        run_publisher = patch("scribe.sessions.tasks.process_session_run.apply_async")
+        self.run_publisher = run_publisher.start()
+        self.addCleanup(run_publisher.stop)
+        segment_publisher = patch(
+            "scribe.sessions.tasks.transcribe_segment.apply_async"
+        )
+        segment_publisher.start()
+        self.addCleanup(segment_publisher.stop)
         self.directory = TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         settings = override_settings(MEDIA_ROOT=self.directory.name)
@@ -56,6 +66,38 @@ class ConcurrencyTests(TransactionTestCase):
         self.assertEqual(sorted(results), [202, 409])
         self.assertEqual(ProcessingRun.objects.count(), 1)
         self.assertEqual(OutboxEvent.objects.count(), 1)
+
+    def test_concurrent_final_segments_wake_one_run(self):
+        segments = [
+            store_part(
+                self.session.pk,
+                SimpleUploadedFile("audio.wav", b"synthetic", "audio/wav"),
+                seq,
+                segment=True,
+            )
+            for seq in range(2)
+        ]
+        commit_session(self.session.pk)
+        run = self.session.runs.get()
+        process_run(run.pk)
+        claimed = [claim_segment(segment.pk) for segment in segments]
+        self.run_publisher.reset_mock()
+        barrier = Barrier(2)
+
+        def finish(segment):
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                return finish_segment(segment, status="done", text="synthetic")
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(list(pool.map(finish, claimed)), [True, True])
+        self.run_publisher.assert_called_once_with(args=[run.pk], retry=False)
+        process_run(run.pk)
+        self.session.refresh_from_db()
+        self.assertEqual(self.session.status, "completed")
 
     def test_concurrent_full_retries_archive_once(self):
         store_audio(

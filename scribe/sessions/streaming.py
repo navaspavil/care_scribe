@@ -11,11 +11,34 @@ from django.db.models import Q
 from django.utils import timezone
 from django.utils.module_loading import import_string
 
-from scribe.sessions.models import AudioFile, AudioSegment, ProcessingRun, Session
+from scribe.sessions.models import (
+    AudioFile,
+    AudioSegment,
+    OutboxEvent,
+    ProcessingRun,
+    Session,
+)
 from scribe.sessions.pipeline import PipelineNotConfigured
 from scribe.sessions.usage import record_usage
 
 logger = logging.getLogger(__name__)
+
+
+def wake_waiting_run(session):
+    from scribe.sessions.tasks import schedule_run
+
+    if session.status != Session.Status.PROCESSING:
+        return
+    if session.transcription_source != "automatic":
+        return
+    if session.audio_segments.filter(
+        status__in=[AudioSegment.Status.PENDING, AudioSegment.Status.TRANSCRIBING]
+    ).exists():
+        return
+    run = session.runs.filter(status=ProcessingRun.Status.PENDING).first()
+    if run is not None:
+        OutboxEvent.objects.filter(run=run).update(available_at=timezone.now())
+        schedule_run(run.pk)
 
 
 def claim_segment(segment_id):
@@ -53,13 +76,15 @@ def claim_segment(segment_id):
                 + 60
             )
         segment.save()
+        if segment.status == AudioSegment.Status.FAILED:
+            wake_waiting_run(session)
         return segment if segment.status == AudioSegment.Status.TRANSCRIBING else None
 
 
 def finish_segment(segment, **values):
     with transaction.atomic():
-        Session.objects.select_for_update().get(pk=segment.session_id)
-        return (
+        session = Session.objects.select_for_update().get(pk=segment.session_id)
+        finished = (
             AudioSegment.objects.filter(
                 pk=segment.pk,
                 lease_token=segment.lease_token,
@@ -68,6 +93,9 @@ def finish_segment(segment, **values):
             ).update(**values, lease_token=None, lease_expires_at=None)
             == 1
         )
+        if finished:
+            wake_waiting_run(session)
+        return finished
 
 
 def process_segment(segment_id):
@@ -108,13 +136,16 @@ def process_segment(segment_id):
         )
 
 
-def dispatch_segments(publish, limit=100):
+def dispatch_segments(publish, limit=100, *, segment_id=None):
     delivered = 0
     for _unused in range(limit):
         now = timezone.now()
         with transaction.atomic():
+            segments = AudioSegment.objects.all()
+            if segment_id is not None:
+                segments = segments.filter(pk=segment_id)
             segment = (
-                AudioSegment.objects.select_for_update(skip_locked=True, of=("self",))
+                segments.select_for_update(skip_locked=True, of=("self",))
                 .filter(
                     Q(status=AudioSegment.Status.PENDING)
                     | Q(

@@ -20,7 +20,7 @@ from scribe.sessions.models import (
     Transcript,
 )
 from scribe.sessions.pipeline import PipelineNotConfigured, TranscriptResult
-from scribe.sessions.streaming import assembled_audio
+from scribe.sessions.streaming import assembled_audio, wake_waiting_run
 from scribe.sessions.usage import record_usage
 
 logger = logging.getLogger(__name__)
@@ -247,17 +247,21 @@ def defer_for_segments(run):
         OutboxEvent.objects.filter(run=run).update(
             available_at=timezone.now() + timedelta(seconds=5)
         )
+        wake_waiting_run(session)
 
     save_if_owned(run, defer)
 
 
-def dispatch_outbox(publish, limit=100):
+def dispatch_outbox(publish, limit=100, *, run_id=None):
     delivered = 0
     for _unused in range(limit):
         now = timezone.now()
         with transaction.atomic():
+            events = OutboxEvent.objects.all()
+            if run_id is not None:
+                events = events.filter(run_id=run_id)
             event = (
-                OutboxEvent.objects.select_for_update(skip_locked=True, of=("self",))
+                events.select_for_update(skip_locked=True, of=("self",))
                 .filter(
                     Q(run__status=ProcessingRun.Status.PENDING)
                     | Q(
