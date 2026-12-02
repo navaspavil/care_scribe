@@ -12,3 +12,4 @@ storage/
 staticfiles/
 .DS_Store
 .idea/
+scripts/restore-care-permissions.sh
