@@ -1,0 +1,52 @@
+# An OP consultation for trying Scribe. Fictional people and details.
+# Each line is one turn: DOCTOR, PATIENT or WIFE, then what they say.
+# Recorded on Wednesday 2 December 2026: "Sunday night" is 29 November and
+# "Monday" is 7 December.
+
+DOCTOR: Good morning, come in, come in. Please have a seat. Arun, right?
+PATIENT: Yes doctor, good morning. Sorry, we're a little late. The traffic near the junction was terrible today, there's some road work going on again.
+DOCTOR: Oh, don't worry about it. I think that road has been under construction since the day I joined here. And who's with you today?
+WIFE: I'm his wife, Divya. He didn't want to come, actually. I had to drag him here.
+DOCTOR: That happens a lot. Everyone thinks they'll be fine by tomorrow. So Arun, tell me, what's troubling you?
+PATIENT: It's this fever, doctor. And my throat is really bad. It started on Sunday night. I thought it was because of the cold drinks at my cousin's birthday party, but it's been three days now and it's not going down.
+DOCTOR: Hmm. So since Sunday night. How high has the fever been? Did you check at home?
+PATIENT: Last night it was one hundred and two. I had chills also. I was shivering under two blankets.
+DOCTOR: Okay. And the throat, is it painful to swallow?
+PATIENT: Very painful. Even drinking water hurts. I'd say the pain is about six out of ten. It's right here in the throat, on both sides.
+DOCTOR: Okay, so moderate pain. Any headache or body ache along with this?
+PATIENT: Yes, full body ache, and a headache, mostly in the evenings. And since yesterday a little dry cough has started.
+DOCTOR: Any runny nose? Nausea, vomiting, any burning when you pass urine?
+PATIENT: No, no vomiting, nothing like that. Urine is fine, nose is okay. But I don't feel like eating anything.
+WIFE: He hasn't eaten properly for two days, doctor. Only some rice kanji.
+DOCTOR: That's alright, kanji is actually good right now. Have you taken any medicine for this?
+PATIENT: I took a Dolo 650 yesterday, twice. That's all.
+DOCTOR: Fine. Now, any long standing health problems? Sugar, BP, anything like that?
+PATIENT: I have sugar, doctor. Type 2 diabetes, diagnosed about four years back. BP is normal as far as I know.
+DOCTOR: And what are you taking for the diabetes?
+PATIENT: Metformin 500, one tablet twice a day after food. I've been on it for four years now. And last year my doctor started Atorvastatin 10 milligrams at night, for cholesterol.
+WIFE: And the vitamin D, you always forget that one. He takes a vitamin D3 sixty thousand units sachet once a week, doctor. I'm the one who reminds him every Sunday.
+DOCTOR: Good, that's useful to know. Any surgeries in the past?
+PATIENT: My appendix was removed in 2015. Nothing else.
+DOCTOR: Any allergies, to medicines or food?
+PATIENT: Yes, amoxicillin. Years back I took it and got a rash all over the body with itching. Nothing serious, it settled in a day. And prawns. My lips swell up if I eat prawns, so I avoid them completely.
+DOCTOR: Okay, good that you told me. I'll keep away from the penicillin group then. Do you smoke or drink?
+PATIENT: I used to smoke, doctor, but I quit two years ago. Alcohol only occasionally, at functions and all.
+WIFE: Occasionally means every wedding in the family. And we have a lot of weddings in December.
+DOCTOR: December is wedding season, what to do. Anyone in the family with diabetes or heart problems?
+PATIENT: My mother has diabetes. My father has high BP, he's on tablets for that.
+DOCTOR: Alright, let me examine you. Temperature is 101.4. Pulse is 98 per minute. BP is 128 by 84. Saturation is 97 percent on room air. Respiratory rate 18. And your weight today is 76 and a half kilos.
+PATIENT: I think I've lost a little weight. I was 78 last month.
+DOCTOR: That happens with fever, you'll get it back. Open your mouth, say aah. Okay. The throat is congested, tonsils are enlarged on both sides, but there's no pus. A couple of small tender lymph nodes in the neck. He's a little dehydrated. No pallor, no jaundice.
+DOCTOR: Chest is clear on both sides, heart sounds are normal, and the abdomen is soft, no tenderness.
+WIFE: Is it something serious, doctor? There's a lot of dengue going around in our area.
+DOCTOR: I understand the worry. Right now this looks like acute pharyngitis, most likely viral. The diabetes is a known problem, and we'll keep an eye on the sugars, because infections can push them up. But to be safe, I'll do a few tests.
+DOCTOR: I'm ordering a complete blood count and a fasting blood glucose. For the fasting sugar, don't eat anything after 10 pm tonight, and come tomorrow morning on an empty stomach. Water is fine. I'd also like a throat swab culture. They'll take that at the lab today itself.
+PATIENT: Okay doctor.
+DOCTOR: Now the medicines. Paracetamol 650, Dolo 650, one tablet three times a day after food, for three days. Cetirizine 10 milligrams, one tablet at night for five days. It can make you a little sleepy, so don't drive after taking it.
+DOCTOR: And Betadine gargle, povidone iodine gargle, three times a day for five days. Continue your Metformin, Atorvastatin and vitamin D as usual. No antibiotics for now.
+WIFE: Should he take steam?
+DOCTOR: Steam is fine, and warm salt water gargles too. Drink plenty of warm fluids, take rest for two days, and avoid cold drinks and ice cream. Check your sugar at home morning and night and note it down.
+DOCTOR: If you have any breathing difficulty, or the fever goes above 103, or it doesn't settle in three days, come back immediately. Otherwise, come back on Monday with the reports.
+PATIENT: Monday, okay. Thank you, doctor.
+DOCTOR: Take care, Arun. And Divya, no weddings for him this week.
+WIFE: I'll make sure of that, doctor. Thank you.

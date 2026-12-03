@@ -1,0 +1,307 @@
+{
+  "title": "OP Consultation",
+  "slug": "op-consultation",
+  "description": "General outpatient consultation: complaint, history, medications, vitals, examination, diagnosis and plan.",
+  "status": "active",
+  "subject_type": "encounter",
+  "version": "1.0",
+  "questions": [
+    {
+      "id": "20118dcc-0d1e-5462-b85c-278ee28bf63d",
+      "link_id": "complaint",
+      "text": "Presenting complaint",
+      "type": "group",
+      "questions": [
+        {
+          "id": "63c0f516-798f-5524-974e-01da6f551df8",
+          "link_id": "chief_complaint",
+          "text": "Chief complaint",
+          "type": "text",
+          "description": "The main reason for the visit, in brief."
+        },
+        {
+          "id": "d9291b18-c1cd-5d25-ac70-523890068105",
+          "link_id": "hpi",
+          "text": "History of present illness",
+          "type": "text",
+          "description": "How the illness started and progressed."
+        },
+        {
+          "id": "83cdf2eb-58c9-5fff-aa00-f482846b77cb",
+          "link_id": "onset_date",
+          "text": "Date of onset",
+          "type": "date"
+        },
+        {
+          "id": "994ee478-1b48-5eb7-bca8-6b770b1a3f7c",
+          "link_id": "symptoms",
+          "text": "Symptoms",
+          "type": "structured",
+          "structured_type": "symptom"
+        },
+        {
+          "id": "a765d264-1939-54ca-a8db-07c88467489c",
+          "link_id": "fever",
+          "text": "Fever",
+          "type": "boolean"
+        },
+        {
+          "id": "7de79a21-a037-514c-95fb-ff3772b4b5d2",
+          "link_id": "associated_symptoms",
+          "text": "Associated symptoms",
+          "type": "choice",
+          "answer_option": [
+            {
+              "value": "Headache"
+            },
+            {
+              "value": "Body ache"
+            },
+            {
+              "value": "Chills"
+            },
+            {
+              "value": "Cough"
+            },
+            {
+              "value": "Sore throat"
+            },
+            {
+              "value": "Runny nose"
+            },
+            {
+              "value": "Nausea"
+            },
+            {
+              "value": "Vomiting"
+            },
+            {
+              "value": "Loss of appetite"
+            },
+            {
+              "value": "Burning urination"
+            }
+          ],
+          "repeats": true
+        },
+        {
+          "id": "21e5aa9e-0f88-555a-bf18-1bd239a6c701",
+          "link_id": "pain_severity",
+          "text": "Pain severity",
+          "type": "choice",
+          "answer_option": [
+            {
+              "value": "Mild"
+            },
+            {
+              "value": "Moderate"
+            },
+            {
+              "value": "Severe"
+            }
+          ]
+        },
+        {
+          "id": "0f18049f-e4d5-5dfa-bc60-972aab914366",
+          "link_id": "pain_score",
+          "text": "Pain score (0-10)",
+          "type": "integer"
+        },
+        {
+          "id": "527f289d-4e8f-5897-a20a-d09a90ea4acc",
+          "link_id": "pain_site",
+          "text": "Site of pain",
+          "type": "choice",
+          "answer_value_set": {
+            "slug": "system-body-site"
+          }
+        }
+      ]
+    },
+    {
+      "id": "8f5f22c1-442b-5435-8c37-f90cb776fa4d",
+      "link_id": "history",
+      "text": "History",
+      "type": "group",
+      "questions": [
+        {
+          "id": "00949936-bf83-53a9-a486-e6958c9756e9",
+          "link_id": "past_history",
+          "text": "Past medical and surgical history",
+          "type": "text"
+        },
+        {
+          "id": "63eb6d1a-89d1-5d93-8577-a08ac4a340c0",
+          "link_id": "current_medications",
+          "text": "Current medications",
+          "type": "structured",
+          "structured_type": "medication_statement"
+        },
+        {
+          "id": "0f6db59f-5d13-503b-add2-e4118acc07ce",
+          "link_id": "allergies",
+          "text": "Allergies",
+          "type": "structured",
+          "structured_type": "allergy_intolerance"
+        },
+        {
+          "id": "091c9c6e-c293-53be-a025-78eec9491757",
+          "link_id": "smoking",
+          "text": "Smoking status",
+          "type": "choice",
+          "answer_option": [
+            {
+              "value": "Never smoked"
+            },
+            {
+              "value": "Former smoker"
+            },
+            {
+              "value": "Current smoker"
+            }
+          ]
+        },
+        {
+          "id": "81cb9249-f4c7-545a-9bd6-c8845cd9d4f9",
+          "link_id": "alcohol",
+          "text": "Alcohol use",
+          "type": "choice",
+          "answer_option": [
+            {
+              "value": "None"
+            },
+            {
+              "value": "Occasional"
+            },
+            {
+              "value": "Regular"
+            }
+          ]
+        },
+        {
+          "id": "8e810350-9912-5538-bdd4-30267d8c042f",
+          "link_id": "family_history",
+          "text": "Family history",
+          "type": "text"
+        }
+      ]
+    },
+    {
+      "id": "6de9799f-bb56-5a57-bfbd-eadfd336aefe",
+      "link_id": "vitals",
+      "text": "Vitals",
+      "type": "group",
+      "questions": [
+        {
+          "id": "cb3784e4-5d8f-5679-a824-a93fdbcaa166",
+          "link_id": "temperature",
+          "text": "Temperature (°F)",
+          "type": "decimal"
+        },
+        {
+          "id": "277d28c1-9ad8-5189-8b71-4973cb1aef77",
+          "link_id": "pulse",
+          "text": "Pulse rate (beats/min)",
+          "type": "integer"
+        },
+        {
+          "id": "ce296f32-f743-59bd-b8db-fb5077e37a58",
+          "link_id": "systolic",
+          "text": "Systolic blood pressure (mmHg)",
+          "type": "integer"
+        },
+        {
+          "id": "39f6abf0-beb4-5333-9b0f-d9cf3cf30803",
+          "link_id": "diastolic",
+          "text": "Diastolic blood pressure (mmHg)",
+          "type": "integer"
+        },
+        {
+          "id": "8f2c0ff4-29d6-5567-b824-4eba40e84a10",
+          "link_id": "spo2",
+          "text": "SpO2 (%)",
+          "type": "integer"
+        },
+        {
+          "id": "2c9b1d1e-c16b-5d93-8ff1-ef0e2fa2de88",
+          "link_id": "respiratory_rate",
+          "text": "Respiratory rate (breaths/min)",
+          "type": "integer"
+        },
+        {
+          "id": "63091409-ab2c-589e-95fa-5e62d5b00a5f",
+          "link_id": "weight",
+          "text": "Weight (kg)",
+          "type": "decimal"
+        }
+      ]
+    },
+    {
+      "id": "1c5420ee-531b-53c1-9a00-b98734a9e213",
+      "link_id": "examination",
+      "text": "Examination and assessment",
+      "type": "group",
+      "questions": [
+        {
+          "id": "b2ec551f-13de-58ac-8664-80496d70639f",
+          "link_id": "general_exam",
+          "text": "General examination",
+          "type": "text"
+        },
+        {
+          "id": "2c8798da-04bd-5ebb-af01-ae451bb99eb7",
+          "link_id": "systemic_exam",
+          "text": "Systemic examination",
+          "type": "text"
+        },
+        {
+          "id": "8ba496ef-5f70-5302-83df-2f0d6ba16af6",
+          "link_id": "diagnosis",
+          "text": "Diagnosis",
+          "type": "structured",
+          "structured_type": "diagnosis"
+        }
+      ]
+    },
+    {
+      "id": "f3b8b596-4a0c-5109-ad8c-f029b146c0f5",
+      "link_id": "plan",
+      "text": "Plan",
+      "type": "group",
+      "questions": [
+        {
+          "id": "761771a3-62ff-5703-8d5f-f8eca00052a2",
+          "link_id": "prescription",
+          "text": "Prescription",
+          "type": "structured",
+          "structured_type": "medication_request"
+        },
+        {
+          "id": "b685f685-f8c5-53f9-8153-11f881388c29",
+          "link_id": "investigations",
+          "text": "Investigations",
+          "type": "structured",
+          "structured_type": "service_request"
+        },
+        {
+          "id": "4ea14ff7-1cd0-5f0b-9120-da1fde4adbee",
+          "link_id": "other_investigation",
+          "text": "Other Investigation",
+          "type": "text"
+        },
+        {
+          "id": "ce6a48f9-b877-55cc-8591-0f6ffe39bbfe",
+          "link_id": "advice",
+          "text": "Advice to patient",
+          "type": "text"
+        },
+        {
+          "id": "38aca3ce-8587-5f45-b005-6b49e24a8ad3",
+          "link_id": "follow_up",
+          "text": "Follow-up date",
+          "type": "date"
+        }
+      ]
+    }
+  ]
+}
