@@ -46,6 +46,9 @@ class Session(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     expires_at = models.DateTimeField(default=session_expiry)
+    # When AUDIO_RETENTION_DAYS deleted the audio files. Every row, and the
+    # text of every segment, is kept.
+    audio_deleted_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         db_table = "care_scribe_session"
@@ -113,7 +116,10 @@ class AudioSegment(models.Model):
         Session, related_name="audio_segments", on_delete=models.CASCADE
     )
     seq = models.PositiveIntegerField()
-    data = models.FileField(upload_to=blob_key, storage=get_storage, max_length=255)
+    # Empty once AUDIO_RETENTION_DAYS deleted the file.
+    data = models.FileField(
+        upload_to=blob_key, storage=get_storage, max_length=255, blank=True
+    )
     filename = models.CharField(max_length=255)
     content_type = models.CharField(max_length=100)
     byte_size = models.PositiveBigIntegerField()
@@ -143,24 +149,6 @@ class AudioSegment(models.Model):
 
     def __str__(self):
         return f"Audio segment {self.pk}"
-
-
-class FullRecording(models.Model):
-    """The segments stitched into one WAV, for a retry with scope "transcription"."""
-
-    session = models.OneToOneField(
-        Session, related_name="full_recording", on_delete=models.CASCADE
-    )
-    data = models.FileField(upload_to=blob_key, storage=get_storage, max_length=255)
-    byte_size = models.PositiveBigIntegerField()
-    source_digest = models.CharField(max_length=64)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        db_table = "care_scribe_full_recording"
-
-    def __str__(self):
-        return f"Full recording {self.pk}"
 
 
 class ProcessingRun(models.Model):

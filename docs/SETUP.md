@@ -103,7 +103,8 @@ token. Each user enables Filly in their user menu's **Filly** page.
   `"code": "token_not_valid"`, and the frontend retries once with the
   refreshed token.
 - **Nothing happens after commit.** Celery is not running, or runs old code:
-  restart it. The relays in its log must fire every few seconds.
+  restart it. The relays in its log must fire every few seconds. If
+  `CARE_SCRIBE_CELERY_QUEUE` is set, a worker must read that queue.
 - **`pipeline_not_configured`.** The model for that stage, or its key, is
   missing or invalid. Nothing is ever simulated.
 - **`translation_failed`.** The extraction model could not translate the
@@ -115,6 +116,8 @@ token. Each user enables Filly in their user menu's **Filly** page.
   retries (the session's `segments` show its `error_code`), so no form was
   filled. Retry the transcription, or send a corrected transcript with a
   structuring retry. Segments with only a cough or noise do not cause this.
+- **`audio_deleted` on a transcription retry.** `AUDIO_RETENTION_DAYS`
+  deleted the session's audio. A structuring retry still works.
 - **A Sarvam call fails with audio over 30 s.** Sarvam's REST limit; segments
   from the frontend are 25 s at most, so this means a client sent longer
   ones.
@@ -124,7 +127,26 @@ token. Each user enables Filly in their user menu's **Filly** page.
 ## Production notes
 
 - Care's production Celery worker runs with a concurrency of 1 by default,
-  and model calls can take up to the configured timeouts (120 s). Give the
-  worker more concurrency, or a dedicated worker, for real use.
+  and model calls can take up to the configured timeouts (120 s). While one
+  waits, so do other clinicians' segments and Care's own tasks. Give Scribe a
+  worker of its own:
+  1. Set `CARE_SCRIBE_CELERY_QUEUE=scribe` for the backend, Care's Celery
+     worker and Beat: each of them sends Scribe tasks.
+  2. Run a worker that reads only that queue, with room for several model
+     calls at once (the concurrency is an example):
+
+     ```bash
+     celery --app=config.celery_app worker -Q scribe --concurrency=4 --loglevel=info
+     ```
+
+  Care's worker keeps reading the default queue, unchanged. Without a worker
+  on the Scribe queue, nothing is transcribed and sessions stay
+  `processing`. The simpler alternative is more concurrency for Care's worker
+  (`CELERY_WORKER_CONCURRENCY`), shared with Care's tasks.
 - Audio is stored in Care's patient bucket under `care_scribe/` and never
   served by URL. Use only test recordings, not patient data, to try models.
+- Only the uploaded segments are stored, and they are kept until deleted. Set
+  `CARE_SCRIBE_AUDIO_RETENTION_DAYS` (e.g. `30`) to delete each session's
+  audio that many days after it was recorded; the cleanup runs in Beat every
+  day at midnight. A transcription retry is impossible after that; the
+  transcript, form result and usage stay.

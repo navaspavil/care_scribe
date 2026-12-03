@@ -193,42 +193,6 @@ class Migration(migrations.Migration):
             },
         ),
         migrations.CreateModel(
-            name="FullRecording",
-            fields=[
-                (
-                    "id",
-                    models.BigAutoField(
-                        auto_created=True,
-                        primary_key=True,
-                        serialize=False,
-                        verbose_name="ID",
-                    ),
-                ),
-                (
-                    "data",
-                    models.FileField(
-                        max_length=255,
-                        storage=scribe.storage.get_storage,
-                        upload_to=scribe.models.blob_key,
-                    ),
-                ),
-                ("byte_size", models.PositiveBigIntegerField()),
-                ("source_digest", models.CharField(max_length=64)),
-                ("created_at", models.DateTimeField(auto_now_add=True)),
-                (
-                    "session",
-                    models.OneToOneField(
-                        on_delete=django.db.models.deletion.CASCADE,
-                        related_name="full_recording",
-                        to="scribe.session",
-                    ),
-                ),
-            ],
-            options={
-                "db_table": "care_scribe_full_recording",
-            },
-        ),
-        migrations.CreateModel(
             name="AudioSegment",
             fields=[
                 (

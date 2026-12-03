@@ -132,6 +132,8 @@ def serialize_session(session):
         "language": session.language,
         "created_at": session.created_at.isoformat(),
         "expires_at": session.expires_at.isoformat(),
+        "audio_deleted_at": session.audio_deleted_at
+        and session.audio_deleted_at.isoformat(),
         "transcript": transcript,
         "segments": [
             {

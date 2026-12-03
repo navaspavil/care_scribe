@@ -1,3 +1,4 @@
+import os
 import struct
 import wave
 from datetime import timedelta
@@ -7,7 +8,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.utils import timezone
 
 from scribe.llm import OutputResult, TranscriptResult
-from scribe.models import AudioSegment, FullRecording, OutboxEvent, Transcript
+from scribe.models import AudioSegment, OutboxEvent, Transcript
 from scribe.processing import process_run
 from scribe.services import retry_full_recording
 from scribe.streaming import (
@@ -25,13 +26,22 @@ from scribe.tests.base import (
 
 
 class FullPipeline:
+    recordings = []
+
     def transcribe(self, audio, *, language, segment=False):
+        FullPipeline.recordings.append(audio.name)
         with wave.open(audio, "rb") as recording:
+            seconds = recording.getnframes() / recording.getframerate()
             if recording.readframes(recording.getnframes()) != struct.pack(
                 "<4h", 100, 200, 300, 400
             ):
                 raise AssertionError("Incorrect assembled PCM")
-        return TranscriptResult("New full-recording transcript", "en", translated=True)
+        return TranscriptResult(
+            "New full-recording transcript",
+            "en",
+            usage={"function": "stt", "provider": "groq", "audio_seconds": seconds},
+            translated=True,
+        )
 
     def structure(self, transcript, declaration):
         return OutputResult({"note": transcript})
@@ -58,6 +68,7 @@ class FullRecordingTests(ScribeAPITestCase):
 
     def setUp(self):
         super().setUp()
+        FullPipeline.recordings = []
         self.session = self.api_session(
             outputs=[{"type": "transcript"}, {"type": "note"}]
         )
@@ -75,6 +86,9 @@ class FullRecordingTests(ScribeAPITestCase):
 
     def retry(self, body=None):
         return self.client.post(self.url(self.session, "retry/"), body, format="json")
+
+    def stored_files(self):
+        return os.listdir(self.storage_root)
 
     def test_full_retry_archives_rebuilds_and_regenerates_all_outputs(self):
         response = self.retry()
@@ -97,32 +111,26 @@ class FullRecordingTests(ScribeAPITestCase):
         self.assertEqual(
             list(self.session.outputs.values_list("attempt", flat=True)), [1, 1]
         )
-        recording = FullRecording.objects.get(session=self.session)
-        self.assertEqual(recording.byte_size, 52)
+        # Only the two segments are stored; the stitched file was temporary.
+        self.assertEqual(len(self.stored_files()), 2)
+        self.assertFalse(os.path.exists(FullPipeline.recordings[0]))
+        usage = self.session.usage_events.get()
+        self.assertEqual(usage.function, "stt")
+        self.assertEqual(usage.run_id, self.session.runs.get().pk)
+        self.assertEqual(usage.audio_seconds, 4 / 16000)
         self.assertEqual(self.session.audio_segments.count(), 2)
         self.assertEqual(self.session.audio_segments.first().text, "Old live text")
         previous_result = self.session.runs.get().previous_result
         self.assertEqual(previous_result["transcript"]["text"], "Old live transcript")
         self.assertEqual(previous_result["outputs"][0]["result"], {"old": "result"})
         self.assertEqual(self.session.runs.count(), 1)
+        # A second retry stitches the segments again, and stores nothing either.
         self.assertEqual(self.retry().status_code, 202)
-        with (
-            patch(
-                "scribe.full_recording.wave.open",
-                side_effect=AssertionError("Must use cache"),
-            ),
-            patch.object(
-                FullPipeline,
-                "transcribe",
-                return_value=TranscriptResult(
-                    "Second transcript", "en", translated=True
-                ),
-            ),
-        ):
-            process_run(self.session.runs.latest("number").pk)
-        self.assertEqual(FullRecording.objects.count(), 1)
-        self.session.refresh_from_db()
-        self.assertEqual(self.session.transcript.text, "Second transcript")
+        process_run(self.session.runs.latest("number").pk)
+        self.assertEqual(len(FullPipeline.recordings), 2)
+        self.assertEqual(len(self.stored_files()), 2)
+        self.assertEqual(self.session.usage_events.count(), 2)
+        self.assertEqual(self.session.runs.count(), 2)
 
     def test_failed_retry_preserves_history_and_recommit_uses_full_source(self):
         self.session.audio_segments.update(status="failed", text="")
@@ -197,7 +205,6 @@ class FullRecordingTests(ScribeAPITestCase):
                     self.session.runs.latest("number").error_code,
                     "recording_assembly_failed",
                 )
-                self.assertFalse(FullRecording.objects.exists())
 
     def test_assembly_size_limit(self):
         self.retry()
@@ -252,7 +259,6 @@ class FullRecordingTests(ScribeAPITestCase):
                     self.session.runs.latest("number").error_code,
                     "recording_assembly_failed",
                 )
-                self.assertFalse(FullRecording.objects.exists())
 
     def test_retry_limit_expiry_and_access(self):
         # An expired session can still be retried: only uploads and commits expire.
@@ -370,7 +376,7 @@ class FullRecordingTests(ScribeAPITestCase):
         self.session.refresh_from_db()
         self.assertEqual(self.session.status, "completed")
         self.assertEqual(self.session.transcript.text, "Samples 100 Samples 300")
-        self.assertFalse(FullRecording.objects.exists())
+        self.assertEqual(len(self.stored_files()), 2)
         self.assertEqual(
             list(self.session.outputs.values_list("attempt", flat=True)), [1, 1]
         )

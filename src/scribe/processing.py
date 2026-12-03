@@ -1,14 +1,12 @@
 import logging
 import uuid
 from datetime import timedelta
-from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from scribe.full_recording import RecordingAssemblyError, full_recording
+from scribe.full_recording import RecordingAssemblyError, stitched_recording
 from scribe.llm import (
     OutputTruncated,
     PipelineNotConfigured,
@@ -30,16 +28,6 @@ from scribe.usage import record_usage
 
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
-CONTENT_TYPE_EXTENSIONS = {
-    "audio/mpeg": ".mp3",
-    "audio/mp4": ".mp4",
-    "audio/wav": ".wav",
-    "audio/x-wav": ".wav",
-    "audio/webm": ".webm",
-    "audio/ogg": ".ogg",
-    "audio/m4a": ".m4a",
-    "audio/aac": ".aac",
-}
 
 
 def lease_seconds():
@@ -179,19 +167,14 @@ def transcribe_run(run, session, scribe):
             ),
             translated=all(segment.translated for segment in segments),
         )
-    audio = full_recording(session, run) if segments else None
-    if audio is None:
+    if not segments:
         fail_remaining(run, "audio_missing")
         return None
-    suffix = Path(getattr(audio, "filename", "full-recording.wav")).suffix.lower() or (
-        CONTENT_TYPE_EXTENSIONS.get(getattr(audio, "content_type", "audio/wav"), ".mp3")
-    )
-    with NamedTemporaryFile(suffix=suffix) as local_audio:
-        with audio.data.open("rb") as source:
-            for chunk in source.chunks():
-                local_audio.write(chunk)
-        local_audio.seek(0)
-        result = scribe.transcribe(local_audio, language=session.language)
+    # Stitched on the worker for this one call, never stored.
+    with stitched_recording(segments) as audio:
+        if not renew_lease(run):
+            return None
+        result = scribe.transcribe(audio, language=session.language)
     record_usage(run.session_id, run, result.usage)
     return result
 

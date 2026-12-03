@@ -100,6 +100,8 @@ the frontend offers recording only once they are.
 | `EXTRACTION_MAX_COMPLETION_TOKENS` | `4096` | Also caps a translation, so keep it large enough for long transcripts. |
 | `EXTRACTION_INPUT_PRICE_PER_MILLION`, `EXTRACTION_OUTPUT_PRICE_PER_MILLION` | `0.0` | US dollars per million tokens, used when LiteLLM reports no cost. |
 | `LANGUAGES` | `""` | Spoken languages users may pick, e.g. `ml,ta,hi,en`. See [Languages](#languages). |
+| `AUDIO_RETENTION_DAYS` | `0` | Days to keep audio files, counted from the session's creation. Every day at midnight (Care's Celery timezone) older sessions' files are deleted; sessions, segment text, transcripts, outputs, runs and usage are kept, and only a structuring retry stays possible. `0`: never delete. |
+| `CELERY_QUEUE` | `""` | Celery queue for every Scribe task, e.g. `scribe`, read by a worker of its own. Set the same value for the backend, the worker and Beat. Empty: Celery's default queue, which Care's worker reads. See [Production notes](docs/SETUP.md#production-notes). |
 | `AWS_REGION_NAME`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | `""` | Bedrock models only (env `CARE_SCRIBE_AWS_*`). Sent with each call; Care's own AWS settings are never used for models. |
 
 Each cost stays in the currency its provider bills in (rupees for Sarvam, US
@@ -157,7 +159,9 @@ asynchronous (minutes per job), so it is not used. Live segments are 25 s at
 most, so they always fit. A **transcription retry** with a Sarvam `STT_MODEL`
 therefore sends each stored segment through Sarvam again and joins the
 results; with any other `STT_MODEL` the segments are stitched into one WAV
-and transcribed in one call, with the whole recording as context.
+and transcribed in one call, with the whole recording as context. The WAV is
+built in a temporary file for that call and never stored: the segments are
+the only audio kept.
 
 ## Permission
 
@@ -182,8 +186,10 @@ only their own sessions (another user's session is 404).
 | POST | `sessions/{id}/retry/` | `{"scope": "transcription"}` or `{"scope": "structuring", "transcript"?}` → 202. |
 
 Errors are `{"detail": …}`, with a `code` where the frontend acts on it
-(e.g. `audio_upload_failed`, `session_expired`, `retry_limit_exceeded`).
-Sessions expire after 24 hours.
+(e.g. `audio_upload_failed`, `session_expired`, `retry_limit_exceeded`,
+`audio_deleted`). Sessions expire after 24 hours. With `AUDIO_RETENTION_DAYS`
+set, a session's audio files are deleted that many days after it was created;
+its transcript, outputs and usage are kept.
 
 ## Development
 

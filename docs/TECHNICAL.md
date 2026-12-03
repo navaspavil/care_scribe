@@ -19,8 +19,9 @@ flowchart LR
 ```
 
 The plugin has no process of its own: its views run in Care's backend, its
-tasks in Care's Celery worker, and its relays are registered with Care's
-Celery Beat (`tasks.py`, `on_after_finalize`).
+tasks in Care's Celery worker (or a worker reading `CELERY_QUEUE`), and its
+relays are registered with Care's Celery Beat (`tasks.py`,
+`on_after_finalize`).
 
 ## Modules (`src/scribe/`)
 
@@ -34,30 +35,189 @@ Celery Beat (`tasks.py`, `on_after_finalize`).
 | `services.py` | Create, upload, commit and retry, in transactions |
 | `streaming.py` | Per-segment transcription with leases |
 | `processing.py` | A processing run: transcript, English, extraction |
-| `full_recording.py` | Stitching segments into one WAV for a retry |
+| `full_recording.py` | Stitching segments into one WAV for a retry, in a temporary file |
 | `llm.py` | LiteLLM pipeline: speech, translation, extraction, usage |
 | `sarvam.py` | Sarvam speech-to-text REST client |
 | `schema.py` | JSON Schema for a form's fields |
 | `storage.py` | Lazy S3 storage on Care's patient bucket |
 | `languages.py` | `LANGUAGES`: session check, and the copy into Filly's plug config after `migrate` |
 | `usage.py` | Usage events and costs |
+| `retention.py` | `AUDIO_RETENTION_DAYS`: deleting old audio files |
 | `tasks.py` | Celery tasks and periodic relays |
 
 ## Data model
 
-Tables are named `care_scribe_<model>`, after the package (the app is `scribe`). None has a foreign key into Care:
-users and facilities are kept by their `external_id`.
+Scribe keeps its state in seven tables in Care's database, named
+`care_scribe_<model>` after the package (the app is `scribe`). None has a
+foreign key into Care: the user and the facility are kept by their Care
+`external_id`. Every other table belongs to a session.
 
-| Model | Description |
-| --- | --- |
-| `Session` | One recording: `external_id` (the API id), `user_external_id`, `facility_external_id`, status, mode, spoken `language`, transcription source, 24 h expiry. |
-| `AudioSegment` | One uploaded segment, unique `(session, seq)`: file, digest, status, text, language, `translated`, attempts, lease, delivery count. |
-| `FullRecording` | Stitched WAV for a LiteLLM transcription retry, with the digest of its sources. |
-| `Transcript` | Final text (always English), `edited` when the clinician corrected it. |
-| `Output` | Requested output (`transcript` or `form`): declaration, status, attempt, result, errors. |
-| `ProcessingRun` | One attempt at processing: number, status, lease, error, previous result. One active run per session. |
-| `OutboxEvent` | Durable dispatch record for a run. |
-| `UsageEvent` | One paid model call (an extraction and its repair share a row): function (`stt`, `translation`, `extraction`), provider, model, tokens or audio seconds, cost and its currency, latency in ms. Written also when the answer could not be used. |
+```mermaid
+erDiagram
+    SESSION ||--o{ AUDIO_SEGMENT : "recorded as"
+    SESSION ||--o| TRANSCRIPT : "ends with"
+    SESSION ||--|{ OUTPUT : "asks for"
+    SESSION ||--o{ PROCESSING_RUN : "processed by"
+    PROCESSING_RUN ||--|| OUTBOX_EVENT : "sent by"
+    SESSION ||--o{ USAGE_EVENT : "billed in"
+    PROCESSING_RUN |o--o{ USAGE_EVENT : "made"
+```
+
+| Table | One row per | Purpose |
+| --- | --- | --- |
+| `session` | recording | Who recorded it, where, in which language, and how far processing got |
+| `audio_segment` | uploaded segment (25 s at most) | The audio and its text, so the transcript grows while recording and one bad segment can be retried alone. The only stored copy of the audio |
+| `transcript` | session, at most | The final English text the forms are filled from |
+| `output` | result the session must produce | The transcript or the filled form that the frontend reads |
+| `processing_run` | commit or retry | One attempt at producing the outputs, held by one worker at a time |
+| `outbox_event` | run | Makes sure the run's Celery task is sent, even if Redis was down |
+| `usage_event` | paid model call | What each call cost, for the session's `usage` and for reporting |
+
+### `session`
+
+One per recording, created when Filly starts recording. Only `external_id`
+leaves the API.
+
+- `user_external_id`, `facility_external_id`: who recorded it, and where.
+  Every request checks both: the session must be the user's, and the user
+  must hold `can_use_filly` in that facility.
+- `status`: `created`, then `uploading` (first segment), then `processing`
+  (commit or retry), then `completed` (every output succeeded), `partial`
+  (some did) or `failed` (none did). A retry puts a finished session back in
+  `processing`. `expired` is defined but never set.
+- `mode`: `consultation` or `dictation`, as Filly sends it.
+- `modality`: `pending` until audio arrives, then `audio`.
+- `language`: the spoken language picked in Filly (e.g. `ml`), empty when
+  unknown. The transcript is English whatever it is.
+- `transcription_source`: where the text comes from. `automatic` is the
+  segments as recorded, `segment_retry` a Sarvam transcription retry (every
+  segment again), `full_recording` a LiteLLM transcription retry of the
+  segments stitched into one WAV (see [Retry](#retry); the WAV is not kept).
+- `expires_at`: 24 h after creation. After it, uploading and committing are
+  refused (410 `session_expired`); reading and retrying still work.
+- `audio_deleted_at`: when [retention](#retention) deleted the audio files.
+
+### `audio_segment`
+
+One per segment Filly uploads while recording, unique by `(session, seq)`.
+
+- `data`: the file, in Care's patient bucket under `care_scribe/` with a
+  random name, emptied when [retention](#retention) deletes it; `filename`,
+  `content_type`, `byte_size`.
+- `seq`: the segment's position, from 0. `digest` (SHA-256 of the file)
+  makes a repeated upload of the same segment a no-op; a different file for
+  the same `seq` replaces it.
+- `status`: `pending`, then `transcribing`, then `done` or `failed`. `text`
+  is its transcription, empty for a cough or noise. `translated` is true when
+  speech-to-text already returned English (Sarvam's translate mode, or English
+  speech), so the run does not translate it again. `error_code` says why it
+  failed.
+- `attempts`: transcription attempts, 3 at most.
+- `lease_token`, `lease_expires_at`: the worker transcribing it. A lease that
+  runs out (the worker died) lets the segment be handed out again.
+- `available_at`: when the segment relay may next send it: 3 s or 10 s after
+  a transient error, and 30 s after each send, so a lost task is sent again.
+  `deliveries` counts the sends.
+
+### `transcript`
+
+At most one per session: the final English text (`language` is always `en`)
+the forms are filled from. The run writes it after joining the segments and
+translating them when needed. `edited` is true when the clinician sent a
+corrected transcript with a structuring retry; that text is used as sent,
+never translated. A transcription retry deletes it, and the run writes a new
+one.
+
+### `output`
+
+One per result the session must produce: always a `transcript` output, and a
+`form` output when Filly sends fields. This is what the frontend reads.
+
+- `declaration`: for a form, Filly's fields, from which the extraction's JSON
+  Schema is built.
+- `status`: `pending`, then `success`, `partial` (the answer still did not
+  match the schema after the repair) or `failure`.
+- `result`: for the transcript `{"text", "language"}`; for a form, the values
+  Filly turns into answers. `errors`: what did not validate, or why it
+  failed.
+- `attempt`: how many retries it has had. A fourth is refused (429
+  `retry_limit_exceeded`).
+
+### `processing_run`
+
+One per commit and per retry: one attempt at turning the segments into the
+transcript and the outputs. A constraint allows only one `pending` or
+`running` run per session, so two workers never process the same session.
+
+- `number`: 1, 2, … within the session.
+- `status`: `pending`, then `running` (a worker holds it), then `finished`. A
+  run that finds segments still being transcribed goes back to `pending`, and
+  is woken when they are done.
+- `lease_token`, `lease_expires_at`: the worker holding it, renewed between
+  outputs. A worker writes only while it holds the lease. A lease lasts twice
+  the longest model timeout plus 60 s; when it runs out (the worker died),
+  the outbox relay sends the run again.
+- `attempts`: how many times a worker took it; waiting for segments does not
+  count. A fourth take fails the run (`worker_retry_exhausted`).
+- `error_code`: why it ended badly (e.g. `segment_transcription_failed`);
+  `finished_at`.
+- `previous_result`: for a retry, the session as the API showed it before, so
+  the earlier answer is kept.
+
+### `outbox_event`
+
+One per run, written in the same transaction. The run's Celery task is sent
+when that transaction commits; if Redis is down then, or the task is lost,
+Beat's outbox relay (every 5 s) sends it again for any event whose run is
+still `pending`, or `running` with an expired lease. `available_at` spaces
+the sends (30 s after each, 5 s after a failed publish), `deliveries` counts
+them, and `last_published_at` is the last one that succeeded.
+
+### `usage_event`
+
+One per paid model call, and only ever added to. A retry and an answer that
+could not be used (empty, refused, invalid JSON, cut off) each get a row; an
+extraction and its repair share one.
+
+- `function`: `stt`, `translation` or `extraction`; `provider`, `model`.
+- `input_tokens`, `output_tokens` for text models; `audio_seconds` for
+  speech.
+- `cost`, in `currency`: the provider's own, `INR` for Sarvam and `USD` for
+  the others. Costs are never converted, so totals are kept per currency.
+- `latency_ms`: how long the provider took to answer; empty on rows from
+  before it was recorded.
+- `run`: the run that made the call; empty for segment transcriptions, which
+  belong to no run.
+
+The session's `usage` in the API adds up its rows by currency, in all and per
+function. Across sessions, query the table; for example, cost per facility:
+
+```sql
+SELECT s.facility_external_id, u.currency, sum(u.cost)
+FROM care_scribe_usage_event u
+JOIN care_scribe_session s ON s.id = u.session_id
+GROUP BY 1, 2;
+```
+
+### Retention
+
+The segments are the only audio stored. With `AUDIO_RETENTION_DAYS` set, a
+Beat task deletes a session's segment files once the session is that many
+days old (counted from `created_at`), every day at midnight in Care's Celery
+timezone (`retention.py`):
+
+- Only the files go. The session, its segments (status and text), transcript,
+  outputs, runs and usage are kept; `audio_segment.data` is emptied and
+  `session.audio_deleted_at` set.
+- A session with a run in progress is skipped until a later day.
+- A file is deleted before its reference is cleared, under the session's
+  lock. If the bucket refuses, the session keeps its references and is tried
+  again the next day.
+- Afterwards a transcription retry is refused (410 `audio_deleted`); a
+  structuring retry still works on the stored transcript.
+
+With `0` (the default), nothing is deleted: rows and audio stay for good, and
+expiry only stops further uploads and commits.
 
 ## Processing
 
@@ -98,12 +258,34 @@ users and facilities are kept by their `external_id`.
   accepted when the transcription failed and there is no stored transcript,
   so the clinician can complete the partial text and fill the form.
 - **`transcription`** with a LiteLLM `STT_MODEL`: the PCM WAV segments are
-  stitched into one recording and transcribed in one call, then translated.
+  stitched into one recording in a temporary file on the worker, transcribed
+  in one call, then translated. The file is deleted after the call and never
+  stored; each retry stitches again. The run, the transcript and the call's
+  usage are kept as for any run.
 - **`transcription`** with a Sarvam `STT_MODEL`: every segment is reset and
   transcribed again (source `segment_retry`), because Sarvam's REST API takes
   30 s at most.
 
 Each output may be retried 3 times. The previous result is kept on the run.
+Once [retention](#retention) has deleted the audio, only `structuring` is
+possible.
+
+### Queue
+
+Postgres holds the work: a Celery message carries only a row id and wakes a
+worker. There are two tasks, `transcribe_segment` and `process_session_run`,
+both `acks_late`.
+
+- Each is sent when the transaction that created its work commits. If that
+  send fails or the message is lost, Beat's relays send it again: segments
+  every 2 s, runs (from `outbox_event`) every 5 s, for any row that is due and
+  pending, or in progress with an expired lease.
+- A worker claims a row under a lock and writes only while its lease holds,
+  so a message delivered twice does no harm.
+- Every task, the relays included, goes to Celery's default queue, which
+  Care's worker reads, or to `CELERY_QUEUE` when it is set, so a worker of its
+  own runs Scribe (see SETUP's Production notes).
+- Beat also runs the [retention](#retention) cleanup every day at midnight.
 
 ## Models and providers
 
@@ -142,7 +324,8 @@ with `output_truncated`.
   (otherwise 404), and `can_use_filly` must hold in its facility (otherwise
   403), so revoking the permission takes effect immediately.
 - **Audio** goes to Care's patient bucket under `care_scribe/`, private, and
-  is never served by URL.
+  is never served by URL. Only the uploaded segments are stored, and
+  `AUDIO_RETENTION_DAYS` deletes them after that many days.
 - **Model credentials** are plugin settings, sent only to the configured
   provider. The frontend never sees them.
 - **Prompts** treat the transcript as data, not instructions.
@@ -162,9 +345,9 @@ mocked responses. It is a contract test, not an integration test.
 
 ## Known limits
 
-- Care's production Celery worker defaults to a concurrency of 1; model calls
-  can take up to the configured timeouts. A dedicated queue and worker would
-  isolate Scribe.
+- Without `CELERY_QUEUE`, Scribe shares Care's Celery worker, which defaults
+  to a concurrency of 1 in production: a model call, up to its timeout, holds
+  up other sessions and Care's own tasks.
 - Sarvam's batch API could give a full-context Sarvam retry for long
   recordings; it is asynchronous and not used.
 - A long transcript is translated in one completion, bounded by

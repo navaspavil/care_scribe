@@ -5,6 +5,7 @@ network calls replaced.
 """
 
 import json
+import os
 import struct
 import wave
 from unittest.mock import patch
@@ -12,7 +13,7 @@ from unittest.mock import patch
 import httpx
 
 from scribe.llm import TRANSLATION_POLICY, OutputResult, litellm
-from scribe.models import FullRecording, Session, Transcript, UsageEvent
+from scribe.models import Session, Transcript, UsageEvent
 from scribe.processing import process_run
 from scribe.streaming import process_segment
 from scribe.tests.base import ROOT, ScribeAPITestCase, override_plugin, wav_bytes
@@ -269,7 +270,12 @@ class FlowTests(ScribeAPITestCase):
         whole = self.transcriptions[-1]
         self.assertEqual(whole["model"], "groq/whisper-large-v3")
         self.assertEqual(whole["samples"], (100, 200, 300, 400))
-        self.assertTrue(FullRecording.objects.filter(session=session).exists())
+        # The stitched recording is not stored: only the two segments are.
+        self.assertEqual(len(os.listdir(self.storage_root)), 2)
+        retry_run = session.runs.latest("number")
+        self.assertEqual(
+            session.usage_events.filter(function="stt", run=retry_run).count(), 1
+        )
         session.refresh_from_db()
         self.assertEqual(session.transcript.text, "Cough. No fever. Recovered.")
         self.assertEqual(
@@ -333,7 +339,7 @@ class FlowTests(ScribeAPITestCase):
         )
         self.assertEqual(len(self.transcriptions), 2)
         self.assertEqual(len(self.completions), 1)
-        self.assertFalse(FullRecording.objects.filter(session=session).exists())
+        self.assertEqual(len(os.listdir(self.storage_root)), 2)
         session.refresh_from_db()
         self.assertEqual(session.status, "completed")
         self.assertEqual(session.transcript.text, "Cough. No fever.")
@@ -614,7 +620,7 @@ class FlowTests(ScribeAPITestCase):
         )
         self.assertEqual(response.status_code, 202)
         self.structuring()
-        with patch("scribe.processing.full_recording") as assemble:
+        with patch("scribe.processing.stitched_recording") as assemble:
             process_run(session.runs.get().pk)
         assemble.assert_not_called()
         segment.refresh_from_db()

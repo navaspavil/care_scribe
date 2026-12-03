@@ -146,6 +146,17 @@ DEFAULTS = {
     # migrate, and enforced when a session is created. Empty: no limit, and
     # Filly uses its own setting.
     "LANGUAGES": "",
+    # The Celery queue for every Scribe task, e.g. "scribe", so a worker of
+    # its own (celery worker -Q scribe) runs Scribe and model calls do not wait
+    # behind Care's tasks, or Care's behind them. Every Care process (backend,
+    # worker, Beat) must have the same value. Empty: Celery's default queue,
+    # which Care's worker reads.
+    "CELERY_QUEUE": "",
+    # Days to keep the audio files, counted from when the session was
+    # created. Every day at midnight (Care's Celery timezone) the files of
+    # older sessions are deleted from the bucket; the sessions, segment text,
+    # transcripts, outputs, runs and usage are kept. 0: never delete.
+    "AUDIO_RETENTION_DAYS": 0,
     # The pipeline class; tests swap in a fake.
     "PIPELINE_BACKEND": "scribe.llm.LiteLLMPipeline",
 }

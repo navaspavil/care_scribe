@@ -118,6 +118,12 @@ def retry_full_recording(session_id):
     session = Session.objects.select_for_update().get(pk=session_id)
     if session.status not in {"completed", "partial", "failed"}:
         raise ScribeError("Finish the current run before retrying", status=409)
+    if session.audio_deleted_at:
+        raise ScribeError(
+            "The audio was deleted after the retention period",
+            code="audio_deleted",
+            status=410,
+        )
     if not has_audio(session):
         raise ScribeError("No stored audio is available", code="audio_upload_failed")
     if session.outputs.filter(attempt__gte=MAX_RETRIES).exists():
