@@ -69,9 +69,17 @@ class CreateSessionSerializer(serializers.Serializer):
     )
 
 
+# Filly shows the API's message as is, so it speaks to the clinician.
+NO_FIELDS = "Open a form with questions Filly can fill before recording."
+
+
 class CreateRequestSerializer(serializers.Serializer):
     facility_id = serializers.UUIDField()
-    fields = InlineFieldSerializer(many=True, required=False, allow_null=True)
+    # The open form's fields. A session exists to fill them: without any, a
+    # recording would cost a transcription and fill nothing.
+    fields = InlineFieldSerializer(
+        many=True, error_messages={"required": NO_FIELDS, "null": NO_FIELDS}
+    )
     # The spoken languages the user picked; the first is the hint. The
     # transcript is English whatever they are.
     language = serializers.ListField(
@@ -80,6 +88,14 @@ class CreateRequestSerializer(serializers.Serializer):
     mode = serializers.ChoiceField(
         choices=["consultation", "dictation"], default="consultation"
     )
+
+    def validate_fields(self, value):
+        # Checked here, not with allow_empty=False: that nests the message
+        # under non_field_errors, and Filly reads only {"fields": [message]}.
+        # Filly sends [] when the open form has nothing it can fill.
+        if not value:
+            raise serializers.ValidationError(NO_FIELDS, code="fields_required")
+        return value
 
     def validate_language(self, value):
         if rejected := unsupported(value or []):

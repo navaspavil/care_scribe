@@ -173,13 +173,15 @@ Filly in their user menu's **Filly** page.
 
 ## API
 
-All routes are under `/api/scribe/` and need a Care token. A user sees
-only their own sessions (another user's session is 404).
+All routes are under `/api/scribe/`. Care authenticates each request with
+its own REST framework defaults (the user's Care token); Scribe adds no
+authentication of its own and only checks permissions. A user sees only their
+own sessions (another user's session is 404).
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `config/` | `{"enabled": true, "languages": [...]}`: whether both models are set, and the `LANGUAGES` list. |
-| POST | `sessions/` | Create: `{facility_id, fields?, language?, mode?}` → 201. |
+| POST | `sessions/` | Create: `{facility_id, fields, language?, mode?}` → 201. `fields` is the open form's fields, at least one; without them it is 400 and nothing is created. |
 | GET | `sessions/{id}/` | Poll: 202 while working, 206 partial, 200 done or failed. |
 | POST | `sessions/{id}/audio/segments/` | Multipart `seq`, `segment`. |
 | POST | `sessions/{id}/commit/` | Start processing → 202. |

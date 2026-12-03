@@ -23,7 +23,11 @@ class LanguageSettingTests(ScribeAPITestCase):
     def create(self, *codes):
         return self.client.post(
             f"{ROOT}/",
-            {"facility_id": str(self.facility.external_id), "language": list(codes)},
+            {
+                "facility_id": str(self.facility.external_id),
+                "fields": [{"key": "symptom", "type": "string"}],
+                "language": list(codes),
+            },
             format="json",
         )
 

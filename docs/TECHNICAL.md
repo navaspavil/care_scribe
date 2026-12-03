@@ -130,8 +130,8 @@ one.
 
 ### `output`
 
-One per result the session must produce: always a `transcript` output, and a
-`form` output when Filly sends fields. This is what the frontend reads.
+One per result the session must produce: a `transcript` output and a `form`
+output for Filly's fields. This is what the frontend reads.
 
 - `declaration`: for a form, Filly's fields, from which the extraction's JSON
   Schema is built.
@@ -221,9 +221,10 @@ expiry only stops further uploads and commits.
 
 ## Processing
 
-1. **Create.** The view checks `can_use_filly` in the requested facility and
-   creates the session with a transcript output, and a form output when
-   fields are sent.
+1. **Create.** The request must carry the open form's fields, at least one
+   (otherwise 400, and nothing is created): a session exists to fill a form.
+   The view checks `can_use_filly` in the requested facility and creates the
+   session with a transcript output and a form output.
 2. **Upload.** Each segment is stored and a transcription task is scheduled
    on commit. Beat republishes waiting segments every 2 s, so a lost task is
    retried.
@@ -317,12 +318,14 @@ with `output_truncated`.
 
 ## Security
 
-- **Authentication** is Care's: JWT on every request. A missing or invalid
-  token gets 403 (Care sends no `WWW-Authenticate`), with
+- **Authentication** is Care's alone. The views set no authentication
+  classes, so Care's REST framework defaults apply (its JWT, and its other
+  configured methods); Filly sends the user's Care token. A missing or
+  invalid token gets 403 (Care sends no `WWW-Authenticate`), with
   `"code": "token_not_valid"` for an invalid one.
-- **Authorization** on every call: the session must belong to the user
-  (otherwise 404), and `can_use_filly` must hold in its facility (otherwise
-  403), so revoking the permission takes effect immediately.
+- **Authorization** is Scribe's, on every call: the session must belong to
+  the user (otherwise 404), and `can_use_filly` must hold in its facility
+  (otherwise 403), so revoking the permission takes effect immediately.
 - **Audio** goes to Care's patient bucket under `care_scribe/`, private, and
   is never served by URL. Only the uploaded segments are stored, and
   `AUDIO_RETENTION_DAYS` deletes them after that many days.

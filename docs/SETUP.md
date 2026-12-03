@@ -102,6 +102,9 @@ token. Each user enables Filly in their user menu's **Filly** page.
   facility, or the Care token expired. An expired token's 403 has
   `"code": "token_not_valid"`, and the frontend retries once with the
   refreshed token.
+- **"Open a form with questions Filly can fill before recording."** Creating
+  a session returned 400 because Filly sent no fields: the open form has no
+  question Filly can fill, or Filly could not read the form.
 - **Nothing happens after commit.** Celery is not running, or runs old code:
   restart it. The relays in its log must fire every few seconds. If
   `CARE_SCRIBE_CELERY_QUEUE` is set, a worker must read that queue.

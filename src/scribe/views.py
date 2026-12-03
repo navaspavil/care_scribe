@@ -1,8 +1,9 @@
 """The Scribe API, under /api/scribe/.
 
-Every call carries the user's Care token (Care's own JWT authentication). A
-user sees only their own sessions, and only while they hold can_use_filly in
-the session's facility.
+Care authenticates every call (its REST framework defaults; Filly sends the
+user's Care token), and these views set none of their own. Scribe only checks
+permissions: a user sees only their own sessions, and only while they hold
+can_use_filly in the session's facility.
 """
 
 from care.facility.models import Facility
@@ -82,9 +83,7 @@ class ScribeSessionViewSet(GenericViewSet):
         incoming.is_valid(raise_exception=True)
         data = incoming.validated_data
         self.authorize(data["facility_id"])
-        outputs = [{"type": "transcript"}]
-        if data.get("fields"):
-            outputs.append({"type": "form", "fields": data["fields"]})
+        outputs = [{"type": "transcript"}, {"type": "form", "fields": data["fields"]}]
         payload = {"outputs": outputs, "mode": data["mode"]}
         if data.get("language"):
             payload["language_hint"] = data["language"][0]

@@ -5,7 +5,7 @@ from unittest.mock import patch
 from django.utils import timezone
 
 from scribe.models import AudioSegment, OutboxEvent, Session, UsageEvent
-from scribe.serializers import CreateSessionSerializer
+from scribe.serializers import NO_FIELDS, CreateSessionSerializer
 from scribe.tests.base import ROOT, ScribeAPITestCase
 
 
@@ -55,23 +55,42 @@ class SessionAPITests(ScribeAPITestCase):
         self.assertEqual(AudioSegment.objects.filter(session=session).count(), 1)
 
     def test_invalid_create_payloads_create_nothing(self):
+        facility_id = str(self.facility.external_id)
+        fields = [{"key": "x", "type": "string"}]
         for data in (
-            {"facility_id": "../other"},
-            {"facility_id": str(self.facility.external_id), "language": "en"},
-            {
-                "facility_id": str(self.facility.external_id),
-                "fields": [{"key": "x", "type": "unknown"}],
-            },
-            {
-                "facility_id": str(self.facility.external_id),
-                "fields": [{"key": "x", "type": "string"}] * 2,
-            },
-            {"facility_id": str(self.facility.external_id), "mode": "unknown"},
+            {"facility_id": "../other", "fields": fields},
+            {"facility_id": facility_id, "fields": fields, "language": "en"},
+            {"facility_id": facility_id, "fields": [{"key": "x", "type": "unknown"}]},
+            {"facility_id": facility_id, "fields": fields * 2},
+            {"facility_id": facility_id, "fields": fields, "mode": "unknown"},
         ):
             with self.subTest(data=data):
                 response = self.client.post(f"{ROOT}/", data, format="json")
                 self.assertEqual(response.status_code, 400, response.data)
         self.assertFalse(Session.objects.exists())
+
+    def test_a_session_needs_fields_to_fill(self):
+        facility_id = str(self.facility.external_id)
+        for data in (
+            {"facility_id": facility_id},
+            {"facility_id": facility_id, "fields": None},
+            {"facility_id": facility_id, "fields": []},
+        ):
+            with self.subTest(data=data):
+                response = self.client.post(f"{ROOT}/", data, format="json")
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertEqual(response.data, {"fields": [NO_FIELDS]})
+        self.assertFalse(Session.objects.exists())
+        created = self.client.post(
+            f"{ROOT}/",
+            {"facility_id": facility_id, "fields": [{"key": "x", "type": "string"}]},
+            format="json",
+        )
+        self.assertEqual(created.status_code, 201, created.data)
+        self.assertEqual(
+            [output["type"] for output in created.data["outputs"]],
+            ["transcript", "form"],
+        )
 
     def test_expiry_and_terminal_http_codes(self):
         session = self.api_session()

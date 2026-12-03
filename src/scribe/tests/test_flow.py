@@ -384,9 +384,14 @@ class FlowTests(ScribeAPITestCase):
             ):
                 self.transcriptions.clear()
                 self.transcription_replies = [{"text": "Synthetic transcript"}] * 2
+                self.completion_replies = [chat(json.dumps({"symptom": "cough"}))] * 2
                 created = self.client.post(
                     f"{ROOT}/",
-                    {"facility_id": str(self.facility.external_id), **payload},
+                    {
+                        "facility_id": str(self.facility.external_id),
+                        "fields": FORM_FIELDS,
+                        **payload,
+                    },
                     format="json",
                 )
                 self.assertEqual(created.status_code, 201, created.data)
