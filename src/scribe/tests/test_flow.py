@@ -510,22 +510,30 @@ class FlowTests(ScribeAPITestCase):
             list(session.outputs.values_list("attempt", flat=True)), [0, 0]
         )
 
-    def test_edit_requires_existing_transcript_and_finished_session(self):
+    def test_edit_requires_a_finished_session_and_may_supply_the_transcript(self):
         session = self.finished_session()
         body = {"scope": "structuring", "transcript": "Correction"}
         for status in ("created", "uploading", "processing"):
             with self.subTest(status=status):
                 Session.objects.filter(pk=session.pk).update(status=status)
                 self.assertEqual(self.retry(session, body).status_code, 409)
+        self.assertFalse(session.runs.exists())
+        # A failed transcription leaves no transcript; the clinician's text
+        # becomes it.
         Session.objects.filter(pk=session.pk).update(status="failed")
         Transcript.objects.filter(session=session).delete()
         response = self.retry(session, body)
-        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.status_code, 202, response.data)
+        transcript = Transcript.objects.get(session=session)
         self.assertEqual(
-            response.data["detail"], "This session has no transcript to correct"
+            (transcript.text, transcript.language, transcript.edited),
+            ("Correction", "en", True),
         )
-        self.assertFalse(session.runs.exists())
-        self.assertFalse(Transcript.objects.filter(session=session).exists())
+        self.assertEqual(session.runs.count(), 1)
+        self.assertEqual(
+            list(session.outputs.values_list("status", flat=True)),
+            ["pending", "pending"],
+        )
 
     def test_structuring_without_edit_keeps_successful_transcript_output(self):
         session = self.finished_session()

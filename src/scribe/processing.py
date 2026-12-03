@@ -171,7 +171,8 @@ def transcribe_run(run, session, scribe):
             fail_remaining(run, "segment_transcription_failed")
             return None
         return TranscriptResult(
-            " ".join(segment.text.strip() for segment in segments),
+            # A segment with no words (a cough, noise) adds nothing.
+            " ".join(text for segment in segments if (text := segment.text.strip())),
             session.language
             or next(
                 (segment.language for segment in segments if segment.language), None

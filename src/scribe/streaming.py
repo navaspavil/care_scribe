@@ -8,7 +8,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from scribe.llm import PipelineNotConfigured, get_pipeline
+from scribe.llm import PipelineNotConfigured, get_pipeline, is_transient
 from scribe.models import (
     AudioSegment,
     OutboxEvent,
@@ -20,6 +20,10 @@ from scribe.usage import record_usage
 
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
+# Seconds before the second and the third try after a transient failure
+# (llm.is_transient). Kept short: Filly stops waiting for the result about
+# three minutes after the recording ends.
+RETRY_SECONDS = (3, 10)
 # "automatic": the first run; "segment_retry": a full retry with Sarvam, which
 # transcribes every segment again with the STT_* model.
 SEGMENT_SOURCES = ("automatic", "segment_retry")
@@ -120,8 +124,10 @@ def process_segment(segment_id):
                 segment=session.transcription_source != "segment_retry",
             )
         record_usage(segment.session_id, None, result.usage)
-        if not isinstance(result.text, str) or not result.text.strip():
-            raise ValueError("Empty segment transcription")
+        if not isinstance(result.text, str):
+            raise ValueError("Invalid segment transcription")
+        # Empty text (a cough, background noise) still finishes the segment:
+        # it adds nothing to the transcript, and the session goes on.
         finish_segment(
             segment,
             status=AudioSegment.Status.DONE,
@@ -139,6 +145,17 @@ def process_segment(segment_id):
             if isinstance(error, PipelineNotConfigured)
             else "transcription_failed"
         )
+        if is_transient(error) and segment.attempts < MAX_ATTEMPTS:
+            # The segment relay tries it again once the delay has passed; the
+            # waiting run keeps waiting, since the segment is pending.
+            finish_segment(
+                segment,
+                status=AudioSegment.Status.PENDING,
+                error_code=code,
+                available_at=timezone.now()
+                + timedelta(seconds=RETRY_SECONDS[segment.attempts - 1]),
+            )
+            return
         finish_segment(
             segment, status=AudioSegment.Status.FAILED, text="", error_code=code
         )

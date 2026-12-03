@@ -97,14 +97,16 @@ class SegmentSerializer(serializers.Serializer):
 def interim_transcript(session, segments):
     """The text of the segments done so far, once they are all English."""
     done = [segment for segment in segments if segment.status == "done"]
-    if (
-        not done
-        or session.transcription_source == "full_recording"
-        or not all(segment.translated for segment in done)
+    if session.transcription_source == "full_recording" or not all(
+        segment.translated for segment in done
     ):
         return None
+    # A segment with no words (a cough, noise) adds nothing.
+    text = " ".join(text for segment in done if (text := segment.text.strip()))
+    if not text:
+        return None
     return {
-        "text": " ".join(segment.text.strip() for segment in done),
+        "text": text,
         "language": "en",
         "edited": False,
     }

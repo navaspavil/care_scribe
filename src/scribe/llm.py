@@ -18,6 +18,7 @@ from functools import cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import httpx
 import soundfile
 from django.utils.module_loading import import_string
 
@@ -91,6 +92,23 @@ def price_currency(model):
 
 def is_english(language):
     return bool(language) and language.lower().split("-")[0] == "en"
+
+
+# Statuses that usually clear on their own: timeout, too early, rate limit,
+# and server or gateway errors.
+TRANSIENT_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
+
+
+def is_transient(error):
+    """True for a failure worth trying again: a timeout, a dropped connection,
+    a rate limit or a server error. A rejected request, a bad key or an answer
+    that cannot be used would fail the same way again."""
+    if isinstance(error, httpx.TransportError):
+        return True
+    status = getattr(error, "status_code", None)
+    if status is None:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    return status in TRANSIENT_STATUSES
 
 
 def audio_duration(audio):
@@ -270,7 +288,12 @@ class LiteLLMPipeline:
         if not isinstance(payload, dict):
             raise ProviderResponseError(usage=usage)
         text, detected = payload.get("text"), payload.get("language")
-        if not isinstance(text, str) or not text.strip():
+        # Audio with no words in it (a cough, background noise) is an answer,
+        # not a failure: the text is empty, and the caller decides what that
+        # means for a segment or for a whole recording.
+        if text is None:
+            text = ""
+        if not isinstance(text, str):
             raise ProviderResponseError(usage=usage)
         if detected is not None and not isinstance(detected, str):
             raise ProviderResponseError(usage=usage)

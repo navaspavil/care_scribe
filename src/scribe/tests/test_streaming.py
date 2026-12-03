@@ -1,6 +1,7 @@
 from datetime import timedelta
 from unittest.mock import Mock, patch
 
+import httpx
 from django.db import transaction
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -296,6 +297,147 @@ class StreamingAPITests(ScribeAPITestCase):
         self.assertEqual(segment.status, "failed")
         self.session.refresh_from_db()
         self.assertEqual(self.session.transcription_source, "full_recording")
+
+    def test_a_segment_with_no_words_is_done_and_the_rest_is_used(self):
+        self.send(0, b"Synthetic words")
+        self.send(1, b" ")
+        self.send(2, b"More synthetic words")
+        self.commit()
+        for segment in self.session.audio_segments.all():
+            process_segment(segment.pk)
+        self.assertEqual(
+            list(self.session.audio_segments.values_list("status", flat=True)),
+            ["done", "done", "done"],
+        )
+        live = self.get().data["transcript"]["text"]
+        self.assertEqual(live, "Synthetic words More synthetic words")
+        process_run(self.session.runs.get().pk)
+        self.session.refresh_from_db()
+        self.assertEqual(self.session.status, "completed")
+        self.assertEqual(self.session.transcript.text, live)
+
+    def test_a_recording_with_no_words_fails(self):
+        self.send(0, b" ")
+        self.commit()
+        process_segment(self.session.audio_segments.get().pk)
+        self.assertIsNone(self.get().data["transcript"])
+        with self.assertLogs("scribe.processing", level="WARNING"):
+            process_run(self.session.runs.get().pk)
+        self.session.refresh_from_db()
+        self.assertEqual(self.session.status, "failed")
+        self.assertEqual(self.session.runs.get().error_code, "transcription_failed")
+
+    def test_transient_segment_errors_are_tried_again_after_a_delay(self):
+        self.send(0)
+        self.commit()
+        segment = self.session.audio_segments.get()
+        publish = Mock()
+        with (
+            patch.object(
+                StreamingPipeline,
+                "transcribe",
+                side_effect=[
+                    httpx.ReadTimeout("slow"),
+                    TranscriptResult("Synthetic words", "en", translated=True),
+                ],
+            ),
+            self.assertLogs("scribe.streaming", level="WARNING"),
+        ):
+            started = timezone.now()
+            process_segment(segment.pk)
+            segment.refresh_from_db()
+            self.assertEqual(
+                (segment.status, segment.attempts, segment.error_code),
+                ("pending", 1, "transcription_failed"),
+            )
+            self.assertGreaterEqual(
+                segment.available_at, started + timedelta(seconds=3)
+            )
+            # Not before the delay has passed.
+            self.assertEqual(dispatch_segments(publish), 0)
+            AudioSegment.objects.filter(pk=segment.pk).update(
+                available_at=timezone.now()
+            )
+            self.assertEqual(dispatch_segments(publish), 1)
+            process_segment(segment.pk)
+        segment.refresh_from_db()
+        self.assertEqual(
+            (segment.status, segment.text, segment.error_code),
+            ("done", "Synthetic words", ""),
+        )
+        process_run(self.session.runs.get().pk)
+        self.session.refresh_from_db()
+        self.assertEqual(self.session.status, "completed")
+
+    def test_a_segment_fails_after_three_transient_errors(self):
+        self.send(0)
+        self.commit()
+        segment = self.session.audio_segments.get()
+        busy = httpx.HTTPStatusError(
+            "busy",
+            request=httpx.Request("POST", "https://speech.example"),
+            response=httpx.Response(503),
+        )
+        delays = []
+        with (
+            patch.object(StreamingPipeline, "transcribe", side_effect=busy) as call,
+            self.assertLogs("scribe.streaming", level="WARNING"),
+        ):
+            for _attempt in range(3):
+                started = timezone.now()
+                process_segment(segment.pk)
+                segment.refresh_from_db()
+                if segment.status == "pending":
+                    delays.append((segment.available_at - started).total_seconds())
+        self.assertEqual(call.call_count, 3)
+        self.assertEqual([round(delay) for delay in delays], [3, 10])
+        self.assertEqual(
+            (segment.status, segment.attempts, segment.error_code),
+            ("failed", 3, "transcription_failed"),
+        )
+        process_run(self.session.runs.get().pk)
+        self.session.refresh_from_db()
+        self.assertEqual(self.session.status, "failed")
+        self.assertEqual(
+            self.session.runs.get().error_code, "segment_transcription_failed"
+        )
+
+    def test_a_corrected_transcript_fills_a_session_whose_segment_failed(self):
+        self.session = self.api_session(
+            outputs=[
+                {"type": "transcript"},
+                {"type": "form", "fields": [{"key": "note", "type": "string"}]},
+            ]
+        )
+        self.send(0, b"Synthetic words")
+        self.send(1, b"fail")
+        self.commit()
+        with self.assertLogs("scribe.streaming", level="WARNING"):
+            for segment in self.session.audio_segments.all():
+                process_segment(segment.pk)
+        process_run(self.session.runs.get().pk)
+        response = self.get()
+        # Filly shows the words that were transcribed, for the clinician to
+        # complete.
+        self.assertEqual(response.data["status"], "failed")
+        self.assertEqual(response.data["transcript"]["text"], "Synthetic words")
+        corrected = "Synthetic words, and what was missed"
+        response = self.client.post(
+            self.url(self.session, "retry/"),
+            {"scope": "structuring", "transcript": corrected},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 202, response.data)
+        process_run(self.session.runs.latest("number").pk)
+        self.session.refresh_from_db()
+        self.assertEqual(self.session.status, "completed")
+        self.assertEqual(
+            (self.session.transcript.text, self.session.transcript.edited),
+            (corrected, True),
+        )
+        self.assertEqual(
+            self.session.outputs.get(output_type="form").result, {"note": corrected}
+        )
 
     def test_replacement_revokes_old_claim_and_done_text(self):
         self.send(0, b"old")

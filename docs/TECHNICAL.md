@@ -70,13 +70,22 @@ users and facilities are kept by their `external_id`.
 3. **Transcribe a segment.** `STT_SEGMENT_MODEL` (or `STT_MODEL`). Sarvam
    `saaras` with a non-English language uses `translate` mode and marks the
    segment `translated`. The transcript grows while recording continues.
+   - A segment with no words (a cough, background noise) is done with empty
+     text and adds nothing; only a recording with no words at all fails.
+   - A timeout, dropped connection, 429 or 5xx (`llm.is_transient`) is tried
+     again after 3 s, then 10 s. Any other error, or a third transient one,
+     fails the segment (`transcription_failed`).
 4. **Commit.** Creates a `ProcessingRun` and an `OutboxEvent`; Beat relays the
-   outbox every 5 s.
+   outbox every 5 s. A segment that failed while recording is transcribed
+   again, with the same retries.
 5. **Run.** Waits for the segments, joins them, and makes the text English:
    nothing to do if the session is English or every segment is `translated`;
    otherwise one `translate_to_english` call with the extraction model
    (usage `translation`). Saves the transcript with language
-   `en`.
+   `en`. A segment that still failed fails the run
+   (`segment_transcription_failed`) with no form filled, because the
+   transcript would have a gap the clinician cannot see. The poll still
+   shows the text of the other segments.
 6. **Extract.** One call per form output, validated against the form's JSON
    Schema, with one repair call when it does not match.
 7. **Poll.** The frontend reads the session until it is `completed`,
@@ -85,7 +94,9 @@ users and facilities are kept by their `external_id`.
 ### Retry
 
 - **`structuring`**: re-runs extraction on the stored transcript, or on a
-  corrected one the clinician sends (never translated).
+  corrected one the clinician sends (never translated). A corrected one is
+  accepted when the transcription failed and there is no stored transcript,
+  so the clinician can complete the partial text and fill the form.
 - **`transcription`** with a LiteLLM `STT_MODEL`: the PCM WAV segments are
   stitched into one recording and transcribed in one call, then translated.
 - **`transcription`** with a Sarvam `STT_MODEL`: every segment is reset and

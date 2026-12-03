@@ -201,8 +201,6 @@ def retry_structuring(session_id, *, transcript=None):
             raise ScribeError("transcript must be a nonblank string")
         if len(transcript) > 100_000:
             raise ScribeError("transcript exceeds the 100000-character limit")
-        if stored is None:
-            raise ScribeError("This session has no transcript to correct")
     outputs = session.outputs.all()
     if transcript is None:
         outputs = outputs.exclude(output_type="transcript")
@@ -215,7 +213,16 @@ def retry_structuring(session_id, *, transcript=None):
     run = ProcessingRun.objects.create(
         session=session, number=number, previous_result=snapshot
     )
-    if transcript is not None:
+    if transcript is None:
+        pass
+    elif stored is None:
+        # The transcription failed (say, a segment could not be transcribed),
+        # so the clinician's text, written from the partial one Filly shows,
+        # becomes the session's transcript.
+        Transcript.objects.create(
+            session=session, text=transcript, language="en", edited=True
+        )
+    else:
         stored.text = transcript
         stored.edited = True
         stored.save(update_fields=["text", "edited"])

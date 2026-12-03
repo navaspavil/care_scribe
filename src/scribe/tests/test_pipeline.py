@@ -19,6 +19,7 @@ from scribe.llm import (
     PipelineNotConfigured,
     ProviderResponseError,
     audio_duration,
+    is_transient,
     litellm,
 )
 from scribe.processing import process_run
@@ -226,7 +227,7 @@ class ProviderContractTests(ProviderSDKMixin, ScribeTestMixin, SimpleTestCase):
         self.assertEqual(raised.exception.usage["function"], "translation")
         self.assertEqual(raised.exception.usage["input_tokens"], 100)
 
-        self.mock_sdk([{"text": " "}])
+        self.mock_sdk([{"text": 12}])
         with self.assertRaises(ProviderResponseError) as raised:
             LiteLLMPipeline().transcribe(wav_audio(30), language="en")
         self.assertEqual(raised.exception.usage["function"], "stt")
@@ -429,7 +430,6 @@ class ProviderContractTests(ProviderSDKMixin, ScribeTestMixin, SimpleTestCase):
 
     def test_invalid_transcripts_are_rejected(self):
         for payload in (
-            {"text": " "},
             {"text": 12},
             [],
             {"text": "hello", "language": []},
@@ -438,6 +438,50 @@ class ProviderContractTests(ProviderSDKMixin, ScribeTestMixin, SimpleTestCase):
                 self.mock_sdk([payload])
                 with self.assertRaises(ProviderResponseError):
                     LiteLLMPipeline().transcribe(raw_audio(), language="auto")
+
+    def test_audio_with_no_words_is_an_empty_transcript(self):
+        for payload in ({"text": " "}, {"text": ""}, {"text": None}):
+            with self.subTest(payload=payload):
+                self.mock_sdk([payload])
+                result = LiteLLMPipeline().transcribe(raw_audio(), language="en")
+                self.assertEqual(result.text.strip(), "")
+                self.assertEqual(result.usage["function"], "stt")
+
+    def test_only_timeouts_dropped_connections_rate_limits_and_server_errors_are_transient(
+        self,
+    ):
+        request = httpx.Request("POST", "https://speech.example")
+
+        def status(code):
+            return httpx.HTTPStatusError(
+                "status", request=request, response=httpx.Response(code)
+            )
+
+        for error in (
+            LITELLM.Timeout("secret", "test", "openai"),
+            LITELLM.RateLimitError("secret", "test", "openai"),
+            LITELLM.InternalServerError("secret", "openai", "test"),
+            LITELLM.ServiceUnavailableError("secret", "openai", "test"),
+            LITELLM.APIConnectionError("secret", "openai", "test"),
+            httpx.ConnectError("refused", request=request),
+            httpx.ReadTimeout("slow", request=request),
+            status(429),
+            status(503),
+        ):
+            with self.subTest(error=type(error).__name__):
+                self.assertTrue(is_transient(error))
+        for error in (
+            LITELLM.AuthenticationError("secret", "test", "openai"),
+            LITELLM.BadRequestError("secret", "test", "openai"),
+            status(400),
+            status(403),
+            ProviderResponseError(),
+            sarvam.SarvamError(),
+            PipelineNotConfigured(),
+            ValueError(),
+        ):
+            with self.subTest(error=type(error).__name__):
+                self.assertFalse(is_transient(error))
 
     def test_missing_or_invalid_configuration_does_not_make_requests(self):
         for overrides in (
@@ -764,9 +808,17 @@ class SarvamTests(ScribeTestMixin, SimpleTestCase):
                     self.transcribe()
         self.post.assert_not_called()
 
+    def test_a_reply_with_no_words_is_an_empty_transcript(self):
+        for transcript in (" ", None):
+            with self.subTest(transcript=transcript):
+                self.post.return_value = sarvam_reply(transcript, None)
+                result = self.transcribe()
+                self.assertEqual(result.text.strip(), "")
+                self.assertEqual(result.usage["currency"], "INR")
+
     def test_invalid_replies_are_rejected(self):
         for reply, error in (
-            (sarvam_reply(" "), ProviderResponseError),
+            (sarvam_reply(12), ProviderResponseError),
             (sarvam_reply("Cough", []), ProviderResponseError),
             (
                 httpx.Response(
@@ -1010,13 +1062,12 @@ class ProviderWorkerTests(ProviderSDKMixin, ScribeTestMixin, TestCase):
         self.assertEqual([event.input_tokens for event in events], [0, 1200, 1200])
         self.assertTrue(all(event.latency_ms is not None for event in events))
 
-    def test_empty_segment_transcription_is_still_metered(self):
+    def test_a_segment_with_no_words_is_done_and_metered(self):
         self.mock_sdk([{"text": " ", "language": "en"}])
         segment = self.session.audio_segments.get()
-        with self.assertLogs("scribe.streaming", level="WARNING"):
-            process_segment(segment.pk)
+        process_segment(segment.pk)
         segment.refresh_from_db()
-        self.assertEqual(segment.status, "failed")
+        self.assertEqual((segment.status, segment.error_code), ("done", ""))
         event = self.session.usage_events.get()
         self.assertEqual((event.function, event.run_id), ("stt", None))
         self.assertIsNotNone(event.latency_ms)
@@ -1180,7 +1231,7 @@ class LiteLLMWireTests(ScribeTestMixin, SimpleTestCase):
                 (500, {"error": {"code": "internal_server_error"}}),
                 httpx.HTTPStatusError,
             ),
-            ((200, {"transcript": " "}), ProviderResponseError),
+            ((200, {"transcript": 12}), ProviderResponseError),
             (
                 (200, {"transcript": "Cough", "language_code": []}),
                 ProviderResponseError,

@@ -111,6 +111,10 @@ token. Each user enables Filly in their user menu's **Filly** page.
 - **`output_truncated`.** A translation or extraction stopped at
   `EXTRACTION_MAX_COMPLETION_TOKENS`; raise it. The cut-off call is still
   counted in the session's usage.
+- **`segment_transcription_failed`.** A segment still failed after its
+  retries (the session's `segments` show its `error_code`), so no form was
+  filled. Retry the transcription, or send a corrected transcript with a
+  structuring retry. Segments with only a cough or noise do not cause this.
 - **A Sarvam call fails with audio over 30 s.** Sarvam's REST limit; segments
   from the frontend are 25 s at most, so this means a client sent longer
   ones.
