@@ -107,7 +107,10 @@ token. Each user enables Filly in their user menu's **Filly** page.
 - **`pipeline_not_configured`.** The model for that stage, or its key, is
   missing or invalid. Nothing is ever simulated.
 - **`translation_failed`.** The extraction model could not translate the
-  transcript; check its key and `EXTRACTION_MAX_COMPLETION_TOKENS`.
+  transcript; check its key.
+- **`output_truncated`.** A translation or extraction stopped at
+  `EXTRACTION_MAX_COMPLETION_TOKENS`; raise it. The cut-off call is still
+  counted in the session's usage.
 - **A Sarvam call fails with audio over 30 s.** Sarvam's REST limit; segments
   from the frontend are 25 s at most, so this means a client sent longer
   ones.

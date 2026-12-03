@@ -15,15 +15,22 @@ from scribe import sarvam
 from scribe.llm import (
     TRANSLATION_POLICY,
     LiteLLMPipeline,
+    OutputTruncated,
     PipelineNotConfigured,
     ProviderResponseError,
+    audio_duration,
     litellm,
 )
 from scribe.processing import process_run
 from scribe.schema import build_schemas, parse_json, validate_output
 from scribe.services import commit_session
 from scribe.streaming import process_segment
-from scribe.tests.base import ScribeTestMixin, override_plugin, wav_bytes
+from scribe.tests.base import (
+    ScribeTestMixin,
+    float_wav_bytes,
+    override_plugin,
+    wav_bytes,
+)
 
 # Through scribe.llm, so LiteLLM loads its bundled cost map, not the network's.
 LITELLM = litellm()
@@ -149,6 +156,7 @@ class ProviderContractTests(ProviderSDKMixin, ScribeTestMixin, SimpleTestCase):
         self.assertEqual(usage["provider"], "openai")
         self.assertEqual(usage["audio_seconds"], 30.0)
         self.assertAlmostEqual(usage["cost"], 0.3)
+        self.assertEqual(usage["currency"], "USD")
 
     @override_plugin(STT_MODEL="groq/whisper-large-v3", STT_PRICE_PER_MINUTE=0)
     def test_transcription_falls_back_to_the_litellm_cost_map(self):
@@ -157,6 +165,79 @@ class ProviderContractTests(ProviderSDKMixin, ScribeTestMixin, SimpleTestCase):
         self.assertEqual(usage["provider"], "groq")
         self.assertEqual(usage["audio_seconds"], 10.0)
         self.assertAlmostEqual(usage["cost"], 10 * 3.083e-05)
+
+    def test_latency_is_measured_around_each_provider_call(self):
+        self.mock_sdk(
+            [
+                {"text": "Synthetic transcript", "language": "en"},
+                completion({"days": -1}),
+                completion({"days": 4}),
+            ]
+        )
+        with patch("scribe.llm.time") as clock:
+            clock.monotonic.side_effect = [10.0, 10.25, 20.0, 21.5, 30.0, 30.75]
+            stt = LiteLLMPipeline().transcribe(wav_audio(1), language="en").usage
+            extraction = LiteLLMPipeline().structure("Four days.", FORM).usage
+        self.assertEqual(stt["latency_ms"], 250)
+        # The extraction and its repair.
+        self.assertEqual(extraction["latency_ms"], 2250)
+
+    @override_plugin(
+        STT_PRICE_PER_MINUTE=0.6,
+        EXTRACTION_INPUT_PRICE_PER_MILLION=2.0,
+        EXTRACTION_OUTPUT_PRICE_PER_MILLION=10.0,
+    )
+    def test_unusable_answers_still_carry_what_they_cost(self):
+        timeout = LITELLM.Timeout("secret", "test", "openai")
+        for name, payloads, error, tokens in (
+            ("bad json", [completion('{"days":')], ProviderResponseError, 1200),
+            (
+                "cut off",
+                [completion({"days": 1}, finish_reason="length")],
+                OutputTruncated,
+                1200,
+            ),
+            (
+                "repair cut off",
+                [completion({"days": -1}), completion("{", finish_reason="length")],
+                OutputTruncated,
+                2400,
+            ),
+            (
+                "repair timed out",
+                [completion({"days": -1}), timeout],
+                type(timeout),
+                1200,
+            ),
+        ):
+            with self.subTest(name):
+                self.mock_sdk(payloads)
+                with self.assertRaises(error) as raised:
+                    LiteLLMPipeline().structure("Synthetic transcript", FORM)
+                usage = raised.exception.usage
+                self.assertEqual(usage["function"], "extraction")
+                self.assertEqual(usage["input_tokens"], tokens)
+                self.assertAlmostEqual(usage["cost"], tokens / 1200 * 0.0054)
+                self.assertIn("latency_ms", usage)
+
+        self.mock_sdk([completion("  ", usage={"prompt_tokens": 100})])
+        with self.assertRaises(ProviderResponseError) as raised:
+            LiteLLMPipeline().translate_to_english("Synthetic", "ml")
+        self.assertEqual(raised.exception.usage["function"], "translation")
+        self.assertEqual(raised.exception.usage["input_tokens"], 100)
+
+        self.mock_sdk([{"text": " "}])
+        with self.assertRaises(ProviderResponseError) as raised:
+            LiteLLMPipeline().transcribe(wav_audio(30), language="en")
+        self.assertEqual(raised.exception.usage["function"], "stt")
+        self.assertEqual(raised.exception.usage["audio_seconds"], 30.0)
+        self.assertAlmostEqual(raised.exception.usage["cost"], 0.3)
+
+    def test_provider_errors_before_an_answer_carry_no_usage(self):
+        self.mock_sdk([LITELLM.Timeout("secret", "test", "openai")])
+        with self.assertRaises(LITELLM.Timeout) as raised:
+            LiteLLMPipeline().structure("Synthetic transcript", FORM)
+        self.assertFalse(getattr(raised.exception, "usage", None))
 
     @override_plugin(STT_MODEL="openai/whisper-1", STT_PRICE_PER_MINUTE=0)
     def test_cost_map_lookup_falls_back_to_the_bare_model_name(self):
@@ -419,6 +500,7 @@ class ProviderContractTests(ProviderSDKMixin, ScribeTestMixin, SimpleTestCase):
         )
         english, usage = LiteLLMPipeline().translate_to_english("മൂന്ന് ദിവസമായി ചുമ", "ml")
         self.assertEqual(english, "Cough for three days.")
+        self.assertIsInstance(usage.pop("latency_ms"), int)
         self.assertEqual(
             usage,
             {
@@ -428,6 +510,7 @@ class ProviderContractTests(ProviderSDKMixin, ScribeTestMixin, SimpleTestCase):
                 "input_tokens": 100,
                 "output_tokens": 20,
                 "cost": 0.0004,
+                "currency": "USD",
             },
         )
         body = self.requests[0]
@@ -450,7 +533,7 @@ class ProviderContractTests(ProviderSDKMixin, ScribeTestMixin, SimpleTestCase):
         for payloads, error in (
             ([completion("  ")], ProviderResponseError),
             ([completion("Cough", refusal="refused")], ProviderResponseError),
-            ([completion("Cough", finish_reason="length")], ProviderResponseError),
+            ([completion("Cough", finish_reason="length")], OutputTruncated),
         ):
             with self.subTest(payloads=payloads):
                 self.mock_sdk(payloads)
@@ -625,14 +708,18 @@ class SarvamTests(ScribeTestMixin, SimpleTestCase):
                 self.assertEqual((name, content_type), ("0.wav", "audio/wav"))
                 self.assertFalse(options["follow_redirects"])
                 self.assertEqual(options["timeout"], 120)
+                usage = dict(result.usage)
+                self.assertIsInstance(usage.pop("latency_ms"), int)
+                # Pay as you go: ₹0.49 a minute, kept in rupees.
+                self.assertAlmostEqual(usage.pop("cost"), 2 / 60 * 0.49)
                 self.assertEqual(
-                    result.usage,
+                    usage,
                     {
                         "function": "stt",
                         "provider": "sarvam",
                         "model": "sarvam/saaras:v4",
                         "audio_seconds": 2.0,
-                        "cost": 0.0,
+                        "currency": "INR",
                     },
                 )
 
@@ -643,6 +730,8 @@ class SarvamTests(ScribeTestMixin, SimpleTestCase):
         self.assertEqual(self.post.call_args.kwargs["data"]["model"], "saarika:v2.5")
         self.assertFalse(result.translated)
         self.assertTrue(self.transcribe("en").translated)
+        # Every Sarvam model and mode has the same price.
+        self.assertAlmostEqual(result.usage["cost"], 2 / 60 * 0.49)
 
     def test_audio_over_thirty_seconds_is_refused_without_a_request(self):
         with self.assertRaises(ProviderResponseError):
@@ -659,7 +748,9 @@ class SarvamTests(ScribeTestMixin, SimpleTestCase):
             self.post.call_args.args[0],
             "https://sarvam-proxy.example/v1/speech-to-text",
         )
+        # The setting is in Sarvam's own currency.
         self.assertAlmostEqual(result.usage["cost"], 0.02)
+        self.assertEqual(result.usage["currency"], "INR")
 
     def test_incomplete_configuration_makes_no_request(self):
         for overrides in (
@@ -893,6 +984,55 @@ class ProviderWorkerTests(ProviderSDKMixin, ScribeTestMixin, TestCase):
         self.assertNotIn(
             "PRIVATE", str(list(self.session.outputs.values_list("errors", flat=True)))
         )
+
+    def test_unusable_answers_are_metered_and_a_cut_off_answer_is_named(self):
+        self.mock_sdk(
+            [
+                {"text": "Synthetic transcript", "language": "en"},
+                completion({"days": 1}, finish_reason="length"),
+                completion('{"note":'),
+            ]
+        )
+        process_segment(self.session.audio_segments.get().pk)
+        with self.assertLogs("scribe.processing", level="WARNING"):
+            process_run(self.session.runs.get().pk)
+        self.assertEqual(
+            [
+                output.errors[0]["code"] if output.errors else None
+                for output in self.session.outputs.all()
+            ],
+            [None, "output_truncated", "extraction_failed"],
+        )
+        events = list(self.session.usage_events.all())
+        self.assertEqual(
+            [event.function for event in events], ["stt", "extraction", "extraction"]
+        )
+        self.assertEqual([event.input_tokens for event in events], [0, 1200, 1200])
+        self.assertTrue(all(event.latency_ms is not None for event in events))
+
+    def test_empty_segment_transcription_is_still_metered(self):
+        self.mock_sdk([{"text": " ", "language": "en"}])
+        segment = self.session.audio_segments.get()
+        with self.assertLogs("scribe.streaming", level="WARNING"):
+            process_segment(segment.pk)
+        segment.refresh_from_db()
+        self.assertEqual(segment.status, "failed")
+        event = self.session.usage_events.get()
+        self.assertEqual((event.function, event.run_id), ("stt", None))
+        self.assertIsNotNone(event.latency_ms)
+
+
+class AudioDurationTests(SimpleTestCase):
+    def test_float_wav_from_the_recorder_is_measured(self):
+        audio = BytesIO(float_wav_bytes([0.0] * 24000))
+        self.assertEqual(audio_duration(audio), 1.5)
+        self.assertEqual(audio.tell(), 0)
+
+    def test_pcm_wav_is_measured_and_unreadable_audio_is_zero(self):
+        self.assertEqual(audio_duration(wav_audio(2)), 2.0)
+        audio = raw_audio(b"not audio")
+        self.assertEqual(audio_duration(audio), 0.0)
+        self.assertEqual(audio.tell(), 0)
 
 
 class LiteLLMWireTests(ScribeTestMixin, SimpleTestCase):

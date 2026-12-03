@@ -10,6 +10,13 @@ from pathlib import Path
 import httpx
 
 DEFAULT_BASE_URL = "https://api.sarvam.ai"
+# Speech to text on the pay-as-you-go plan, from https://www.sarvam.ai/api-pricing
+# on 2 December 2026: ₹0.49 a minute, the same for every model and mode.
+# LiteLLM has no Sarvam price. Sarvam bills in rupees, so its cost is kept in
+# rupees and never converted. The Pro, Growth and Business plans are cheaper:
+# set STT_SEGMENT_PRICE_PER_MINUTE or STT_PRICE_PER_MINUTE, in rupees.
+CURRENCY = "INR"
+PRICE_PER_MINUTE = 0.49
 MAX_SECONDS = 30
 CONTENT_TYPES = {
     ".wav": "audio/wav",

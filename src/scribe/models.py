@@ -214,7 +214,8 @@ class OutboxEvent(models.Model):
 
 
 class UsageEvent(models.Model):
-    # Append-only: a retry or provider fallback spends again, so rows accumulate.
+    # Append-only: every paid call is a row, including a retry and an answer
+    # that could not be used.
     session = models.ForeignKey(
         Session, related_name="usage_events", on_delete=models.CASCADE
     )
@@ -229,6 +230,12 @@ class UsageEvent(models.Model):
     output_tokens = models.PositiveIntegerField(default=0)
     audio_seconds = models.FloatField(default=0)
     cost = models.DecimalField(max_digits=12, decimal_places=6, default=0)
+    # The currency the provider bills in (ISO 4217): "INR" for Sarvam, "USD"
+    # for the providers LiteLLM prices. Never converted, so costs in different
+    # currencies are never added together.
+    currency = models.CharField(max_length=3, default="USD")
+    # How long the provider took to answer; null for rows from before it was kept.
+    latency_ms = models.PositiveIntegerField(null=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

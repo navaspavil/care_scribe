@@ -1,4 +1,5 @@
 import math
+from decimal import Decimal
 
 from rest_framework import serializers
 
@@ -158,24 +159,28 @@ def serialize_session(session):
 
 
 def usage_totals(session):
-    events = list(session.usage_events.all())
-    by_function = {}
-    for event in events:
-        totals = by_function.setdefault(
-            event.function, {"cost": 0.0, "total_tokens": 0, "audio_seconds": 0.0}
-        )
-        totals["cost"] += float(event.cost)
-        totals["total_tokens"] += event.input_tokens + event.output_tokens
-        totals["audio_seconds"] += event.audio_seconds
-    for totals in by_function.values():
-        totals["cost"] = round(totals["cost"], 6)
+    """Tokens, audio and cost, in all and per function.
+
+    Each provider's cost stays in the currency it bills in, so `cost` maps a
+    currency code to an amount, e.g. {"INR": 2.89, "USD": 0.0123}; amounts in
+    different currencies are never converted or added together.
+    """
+
+    def empty():
+        return {"cost": {}, "total_tokens": 0, "audio_seconds": 0.0}
+
+    session_totals, by_function = empty(), {}
+    for event in session.usage_events.all():
+        function_totals = by_function.setdefault(event.function, empty())
+        for totals in (session_totals, function_totals):
+            cost = totals["cost"]
+            cost[event.currency] = cost.get(event.currency, Decimal(0)) + event.cost
+            totals["total_tokens"] += event.input_tokens + event.output_tokens
+            totals["audio_seconds"] += event.audio_seconds
+    for totals in (session_totals, *by_function.values()):
+        totals["cost"] = {
+            currency: float(amount)
+            for currency, amount in sorted(totals["cost"].items())
+        }
         totals["audio_seconds"] = round(totals["audio_seconds"], 3)
-    return {
-        "cost": round(sum(totals["cost"] for totals in by_function.values()), 6),
-        "total_tokens": sum(totals["total_tokens"] for totals in by_function.values()),
-        "audio_seconds": round(
-            sum(totals["audio_seconds"] for totals in by_function.values()), 3
-        ),
-        "pages": 0,
-        "by_function": by_function,
-    }
+    return {**session_totals, "by_function": by_function}

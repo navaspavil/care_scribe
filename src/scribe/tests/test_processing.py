@@ -5,7 +5,13 @@ from unittest.mock import Mock, patch
 from django.test import TestCase
 from django.utils import timezone
 
-from scribe.llm import OutputResult, TranscriptResult, litellm
+from scribe.llm import (
+    OutputResult,
+    OutputTruncated,
+    ProviderResponseError,
+    TranscriptResult,
+    litellm,
+)
 from scribe.models import (
     OutboxEvent,
     Output,
@@ -142,6 +148,44 @@ class ProcessingTests(ScribeTestMixin, TestCase):
         self.assertAlmostEqual(
             float(sum(event.cost for event in self.session.usage_events.all())),
             0.0048,
+        )
+
+    def test_unusable_full_recording_transcription_is_metered(self):
+        process_run(self.run.pk)
+        retry_full_recording(self.session.pk)
+        run = self.session.runs.latest("number")
+        failure = ProviderResponseError(
+            usage={"function": "stt", "audio_seconds": 12.5, "latency_ms": 900}
+        )
+        with (
+            patch.object(FakePipeline, "transcribe", side_effect=failure),
+            self.assertLogs("scribe.processing", level="WARNING"),
+        ):
+            process_run(run.pk)
+        event = self.session.usage_events.latest("id")
+        self.assertEqual(
+            (event.function, event.run_id, event.audio_seconds, event.latency_ms),
+            ("stt", run.pk, 12.5, 900),
+        )
+
+    def test_cut_off_translation_is_metered_and_named(self):
+        Session.objects.filter(pk=self.session.pk).update(language="ml")
+        self.session.audio_segments.update(translated=False)
+        failure = OutputTruncated(
+            usage={"function": "translation", "input_tokens": 400, "latency_ms": 5}
+        )
+        with (
+            patch.object(
+                FakePipeline, "translate_to_english", create=True, side_effect=failure
+            ),
+            self.assertLogs("scribe.processing", level="WARNING"),
+        ):
+            process_run(self.run.pk)
+        event = self.session.usage_events.get(function="translation")
+        self.assertEqual((event.input_tokens, event.run_id), (400, self.run.pk))
+        self.assertEqual(
+            {output.errors[0]["code"] for output in self.session.outputs.all()},
+            {"output_truncated"},
         )
 
     def test_expired_lease_revokes_old_worker(self):

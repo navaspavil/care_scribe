@@ -57,7 +57,7 @@ users and facilities are kept by their `external_id`.
 | `Output` | Requested output (`transcript` or `form`): declaration, status, attempt, result, errors. |
 | `ProcessingRun` | One attempt at processing: number, status, lease, error, previous result. One active run per session. |
 | `OutboxEvent` | Durable dispatch record for a run. |
-| `UsageEvent` | One model call: function (`stt`, `translation`, `extraction`), provider, model, tokens or audio seconds, cost. |
+| `UsageEvent` | One paid model call (an extraction and its repair share a row): function (`stt`, `translation`, `extraction`), provider, model, tokens or audio seconds, cost and its currency, latency in ms. Written also when the answer could not be used. |
 
 ## Processing
 
@@ -103,7 +103,24 @@ API version and timeout. Bedrock and SageMaker get the plugin's
 `AWS_*` settings with each call. Speech uses `litellm.transcription`;
 translation and extraction use `litellm.completion`. LiteLLM is imported
 lazily and uses its bundled cost map (no network fetch). A cost LiteLLM
-reports is used first; the price settings are the fallback.
+reports is used first; the price settings are the fallback. A speech price
+setting overrides the built-in one: LiteLLM's cost map, or for Sarvam, which
+LiteLLM does not price, the pay-as-you-go rate from sarvam.ai/api-pricing
+(₹0.49 a minute on 2 December 2026; `scribe.sarvam.PRICE_PER_MINUTE`).
+
+Each cost stays in the currency its provider bills in: rupees for Sarvam,
+US dollars for the providers LiteLLM prices (and for the extraction price
+settings). Nothing is converted, because exchange rates change daily. The
+session's `usage` reports cost by currency, e.g.
+`"cost": {"INR": 2.89, "USD": 0.0123}`, in all and per function.
+
+Usage is measured as soon as the provider answers, so an answer that cannot
+be used (empty, refused, invalid JSON, cut off) still records what it cost;
+an error before an answer (timeout, HTTP error) records nothing. Audio
+seconds are read from the file (PCM WAV, the frontend's 32-bit float WAV, or
+anything libsndfile reads), else taken from the provider's reported
+duration. An answer that stops at `EXTRACTION_MAX_COMPLETION_TOKENS` fails
+with `output_truncated`.
 
 ## Security
 

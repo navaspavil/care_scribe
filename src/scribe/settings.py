@@ -112,7 +112,9 @@ DEFAULTS = {
     # "json" or "verbose_json" (LiteLLM models; Sarvam ignores it).
     "STT_RESPONSE_FORMAT": "json",
     "STT_TIMEOUT_SECONDS": 120,
-    # Used only when LiteLLM has no price for the model (Sarvam always).
+    # Overrides the built-in price: LiteLLM's cost map, or Sarvam's
+    # pay-as-you-go rate (scribe.sarvam.PRICE_PER_MINUTE). In the provider's
+    # own currency: rupees for Sarvam, US dollars otherwise.
     "STT_PRICE_PER_MINUTE": 0.0,
     # Live segments (at most 25 seconds each). Empty settings fall back to STT_*.
     "STT_SEGMENT_MODEL": "",
@@ -131,7 +133,7 @@ DEFAULTS = {
     # "json_schema" (strict structured output) or "json_object".
     "EXTRACTION_RESPONSE_FORMAT": "json_schema",
     "EXTRACTION_MAX_COMPLETION_TOKENS": 4096,
-    # Used only when LiteLLM reports no cost for the call.
+    # Used only when LiteLLM reports no cost for the call. In US dollars.
     "EXTRACTION_INPUT_PRICE_PER_MILLION": 0.0,
     "EXTRACTION_OUTPUT_PRICE_PER_MILLION": 0.0,
     # Bedrock models only. Passed with each call, so Care's own AWS

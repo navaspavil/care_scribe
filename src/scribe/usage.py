@@ -21,6 +21,8 @@ def record_usage(session_id, run, usage):
             output_tokens=usage.get("output_tokens", 0),
             audio_seconds=usage.get("audio_seconds", 0),
             cost=Decimal(str(round(float(usage.get("cost", 0)), 6))),
+            currency=usage.get("currency") or "USD",
+            latency_ms=usage.get("latency_ms"),
         )
     except Exception as error:
         logger.warning("Usage recording failed: %s", type(error).__name__)

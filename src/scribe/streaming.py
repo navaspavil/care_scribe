@@ -119,9 +119,9 @@ def process_segment(segment_id):
                 language=session.language,
                 segment=session.transcription_source != "segment_retry",
             )
+        record_usage(segment.session_id, None, result.usage)
         if not isinstance(result.text, str) or not result.text.strip():
             raise ValueError("Empty segment transcription")
-        record_usage(segment.session_id, None, result.usage)
         finish_segment(
             segment,
             status=AudioSegment.Status.DONE,
@@ -132,6 +132,8 @@ def process_segment(segment_id):
         )
     except Exception as error:
         logger.warning("Segment %s failed: %s", segment.pk, type(error).__name__)
+        # A provider answer that could not be used is still paid for.
+        record_usage(segment.session_id, None, getattr(error, "usage", None))
         code = (
             "pipeline_not_configured"
             if isinstance(error, PipelineNotConfigured)

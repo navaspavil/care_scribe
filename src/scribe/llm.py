@@ -9,13 +9,16 @@ load it at startup.
 """
 
 import json
+import math
 import os
+import time
 import wave
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import soundfile
 from django.utils.module_loading import import_string
 
 from scribe import sarvam
@@ -28,7 +31,19 @@ class PipelineNotConfigured(Exception):
 
 
 class ProviderResponseError(Exception):
-    pass
+    """The provider answered, but the answer cannot be used.
+
+    `usage` is what the call cost when the provider had already done the
+    work, so a paid but unusable answer is still recorded.
+    """
+
+    def __init__(self, *args, usage=None):
+        super().__init__(*args)
+        self.usage = usage or {}
+
+
+class OutputTruncated(ProviderResponseError):
+    """The answer stopped at EXTRACTION_MAX_COMPLETION_TOKENS."""
 
 
 @dataclass(frozen=True)
@@ -68,22 +83,59 @@ def is_sarvam(model):
     return model.strip().lower().startswith("sarvam/")
 
 
+def price_currency(model):
+    """The currency a provider bills in, which its costs are kept in: rupees
+    for Sarvam, US dollars for the providers LiteLLM prices."""
+    return sarvam.CURRENCY if is_sarvam(model) else "USD"
+
+
 def is_english(language):
     return bool(language) and language.lower().split("-")[0] == "en"
 
 
 def audio_duration(audio):
-    """Seconds of PCM WAV audio, or 0 for containers we cannot read locally."""
+    """Seconds of audio, or 0 for a file that cannot be read locally.
+
+    Filly's segments are 32-bit float WAV, which `wave` cannot open, so
+    anything `wave` rejects is read with libsndfile.
+    """
     position = audio.tell() if audio.seekable() else None
     try:
-        with wave.open(audio, "rb") as recording:
-            rate = recording.getframerate()
-            return recording.getnframes() / float(rate) if rate else 0.0
+        try:
+            with wave.open(audio, "rb") as recording:
+                rate = recording.getframerate()
+                return recording.getnframes() / float(rate) if rate else 0.0
+        except (wave.Error, EOFError):
+            if position is None:
+                return 0.0
+            audio.seek(position)
+            with soundfile.SoundFile(audio) as recording:
+                rate = recording.samplerate
+                return recording.frames / float(rate) if rate else 0.0
     except Exception:
         return 0.0
     finally:
         if position is not None:
             audio.seek(position)
+
+
+def token_count(value):
+    try:
+        return max(int(value or 0), 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def elapsed_ms(started):
+    return round((time.monotonic() - started) * 1000)
+
+
+def add_usage(usage, more):
+    """Two calls of one function, such as an extraction and its repair."""
+    total = dict(usage)
+    for key in ("input_tokens", "output_tokens", "cost", "latency_ms"):
+        total[key] = usage.get(key, 0) + more.get(key, 0)
+    return total
 
 
 EXTRACTION_POLICY = (
@@ -167,6 +219,7 @@ class LiteLLMPipeline:
         options, provider = self.configuration(stage)
         english = is_english(language)
         seconds = audio_duration(audio)
+        started = time.monotonic()
         if provider == "sarvam":
             if not options.get("api_key") or options.get("api_version"):
                 raise PipelineNotConfigured()
@@ -197,31 +250,41 @@ class LiteLLMPipeline:
                 response.model_dump() if hasattr(response, "model_dump") else response
             )
             translated = english
-        if not isinstance(payload, dict):
-            raise ProviderResponseError()
-        text, detected = payload.get("text"), payload.get("language")
-        if not isinstance(text, str) or not text.strip():
-            raise ProviderResponseError()
-        if detected is not None and not isinstance(detected, str):
-            raise ProviderResponseError()
-        seconds = seconds or float(payload.get("duration") or 0)
+        latency_ms = elapsed_ms(started)
+        if not seconds and isinstance(payload, dict):
+            try:
+                reported = float(payload.get("duration") or 0)
+            except (TypeError, ValueError):
+                reported = 0.0
+            seconds = reported if math.isfinite(reported) and reported > 0 else 0.0
         usage = {
             "function": "stt",
             "provider": provider,
             "model": options["model"],
             "audio_seconds": seconds,
             "cost": self.speech_cost(stage, options["model"], seconds),
+            "currency": price_currency(options["model"]),
+            "latency_ms": latency_ms,
         }
+        # The provider has processed (and charged for) the audio by now.
+        if not isinstance(payload, dict):
+            raise ProviderResponseError(usage=usage)
+        text, detected = payload.get("text"), payload.get("language")
+        if not isinstance(text, str) or not text.strip():
+            raise ProviderResponseError(usage=usage)
+        if detected is not None and not isinstance(detected, str):
+            raise ProviderResponseError(usage=usage)
         return TranscriptResult(
             text, detected or language, usage, translated=translated
         )
 
     def speech_cost(self, stage, model, seconds):
+        """In the provider's own currency (price_currency)."""
         price = getattr(plugin_settings, f"{stage}_PRICE_PER_MINUTE", 0) or 0
         if price:
             return float(price) * seconds / 60
         if is_sarvam(model):
-            return 0.0
+            return sarvam.PRICE_PER_MINUTE * seconds / 60
         # LiteLLM keys most speech models by provider prefix (groq/whisper-large-v3).
         costs = litellm().model_cost
         info = next(
@@ -234,10 +297,14 @@ class LiteLLMPipeline:
         )
         return float(info.get("input_cost_per_second") or 0) * seconds
 
-    def completion_usage(self, response, payload, options, provider, function):
-        counts = payload.get("usage") or {}
-        input_tokens = int(counts.get("prompt_tokens") or 0)
-        output_tokens = int(counts.get("completion_tokens") or 0)
+    def completion_usage(
+        self, response, payload, options, provider, function, latency_ms
+    ):
+        counts = payload.get("usage") if isinstance(payload, dict) else None
+        if not isinstance(counts, dict):
+            counts = {}
+        input_tokens = token_count(counts.get("prompt_tokens"))
+        output_tokens = token_count(counts.get("completion_tokens"))
         hidden = getattr(response, "_hidden_params", None)
         cost = float((hidden or {}).get("response_cost") or 0)
         if not cost:
@@ -253,22 +320,42 @@ class LiteLLMPipeline:
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "cost": cost,
+            # LiteLLM reports costs in US dollars, and the price settings
+            # for chat models are in US dollars too.
+            "currency": "USD",
+            "latency_ms": latency_ms,
         }
 
-    def message_content(self, payload):
+    def completion(self, options, provider, function, **request):
+        """One chat call: the message text and the call's usage.
+
+        A provider error raised by the call itself carries no usage. Once the
+        provider has answered, its tokens are paid for, so an answer that
+        cannot be used raises ProviderResponseError with the usage attached.
+        """
+        started = time.monotonic()
+        response = litellm().completion(**options, **request)
+        latency_ms = elapsed_ms(started)
+        payload = response.model_dump() if hasattr(response, "model_dump") else response
+        usage = self.completion_usage(
+            response, payload, options, provider, function, latency_ms
+        )
+        return self.message_content(payload, usage), usage
+
+    def message_content(self, payload, usage):
         try:
             choice = payload["choices"][0]
             message = choice["message"]
-            if (
-                choice["finish_reason"] != "stop"
-                or message.get("refusal")
-                or message.get("tool_calls")
-                or not isinstance(message.get("content"), str)
-            ):
-                raise ProviderResponseError()
-            return message["content"]
+            finish_reason = choice["finish_reason"]
+            content = message.get("content")
+            refused = message.get("refusal") or message.get("tool_calls")
         except (KeyError, IndexError, TypeError) as error:
-            raise ProviderResponseError() from error
+            raise ProviderResponseError(usage=usage) from error
+        if finish_reason == "length":
+            raise OutputTruncated(usage=usage)
+        if finish_reason != "stop" or refused or not isinstance(content, str):
+            raise ProviderResponseError(usage=usage)
+        return content
 
     def max_completion_tokens(self):
         if plugin_settings.EXTRACTION_MAX_COMPLETION_TOKENS <= 0:
@@ -283,8 +370,10 @@ class LiteLLMPipeline:
             if language
             else ""
         )
-        response = litellm().completion(
-            **options,
+        content, usage = self.completion(
+            options,
+            provider,
+            "translation",
             messages=[
                 {"role": "system", "content": TRANSLATION_POLICY + source},
                 {"role": "user", "content": text},
@@ -296,13 +385,10 @@ class LiteLLMPipeline:
             stream=False,
             drop_params=False,
         )
-        payload = response.model_dump() if hasattr(response, "model_dump") else response
-        english = self.message_content(payload).strip()
+        english = content.strip()
         if not english:
-            raise ProviderResponseError()
-        return english, self.completion_usage(
-            response, payload, options, provider, "translation"
-        )
+            raise ProviderResponseError(usage=usage)
+        return english, usage
 
     def complete(self, messages, schema):
         options, provider = self.configuration("EXTRACTION")
@@ -316,24 +402,23 @@ class LiteLLMPipeline:
                 "strict": True,
                 "schema": schema,
             }
-        response = litellm().completion(
-            **options,
+        content, usage = self.completion(
+            options,
+            provider,
+            "extraction",
             messages=messages,
             response_format=response_format,
             max_completion_tokens=self.max_completion_tokens(),
             stream=False,
             drop_params=False,
         )
-        payload = response.model_dump() if hasattr(response, "model_dump") else response
         try:
-            data = parse_json(self.message_content(payload))
+            data = parse_json(content)
         except ValueError as error:
-            raise ProviderResponseError() from error
+            raise ProviderResponseError(usage=usage) from error
         if not isinstance(data, dict):
-            raise ProviderResponseError()
-        return data, self.completion_usage(
-            response, payload, options, provider, "extraction"
-        )
+            raise ProviderResponseError(usage=usage)
+        return data, usage
 
     def structure(self, transcript, declaration):
         model_schema, validation_schema = build_schemas(declaration)
@@ -364,8 +449,12 @@ class LiteLLMPipeline:
                     },
                 ]
             )
-            data, repair = self.complete(messages, model_schema)
-            for key in ("input_tokens", "output_tokens", "cost"):
-                usage[key] += repair[key]
+            try:
+                data, repair = self.complete(messages, model_schema)
+            except Exception as error:
+                # The first answer is paid for, whatever happens to the repair.
+                error.usage = add_usage(usage, getattr(error, "usage", None) or {})
+                raise
+            usage = add_usage(usage, repair)
             errors = validate_output(data, validation_schema)
         return OutputResult(data, valid=not errors, errors=errors, usage=usage)

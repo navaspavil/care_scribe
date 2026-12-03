@@ -29,7 +29,8 @@ in the browser.
 - **Durable processing.** Runs survive a worker restart (leases, an outbox
   and periodic relays).
 - **Usage and cost** per session and function (speech, translation,
-  extraction).
+  extraction), with each call's latency. A call whose answer could not be
+  used is still counted. Costs stay in the currency each provider bills in.
 
 Outputs are drafts for clinician review, not clinical decisions.
 
@@ -83,24 +84,27 @@ the frontend offers recording only once they are.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `STT_SEGMENT_MODEL` | `""` | Model for live segments, e.g. `sarvam/saaras:v4`. Empty uses `STT_MODEL`. |
-| `STT_SEGMENT_API_KEY`, `_BASE_URL`, `_API_VERSION`, `_TIMEOUT_SECONDS`, `_PRICE_PER_MINUTE` | empty / `0` | Its credentials and options; empty or `0` falls back to the `STT_*` value. |
+| `STT_SEGMENT_API_KEY`, `_BASE_URL`, `_API_VERSION`, `_TIMEOUT_SECONDS` | empty / `0` | Its credentials and options; empty or `0` falls back to the `STT_*` value. |
+| `STT_SEGMENT_PRICE_PER_MINUTE` | `0.0` | As `STT_PRICE_PER_MINUTE`, for the segment model. |
 | `STT_MODEL` | `""` | Speech model for the whole recording and for segments without a segment model, e.g. `groq/whisper-large-v3`, `openai/gpt-4o-transcribe`, `azure/<deployment>`, `sarvam/saaras:v4`. |
 | `STT_API_KEY` | `""` | Its API key. |
 | `STT_BASE_URL` | `""` | Only for an OpenAI-compatible server, Azure or a Sarvam proxy. |
 | `STT_API_VERSION` | `""` | Azure only. |
 | `STT_RESPONSE_FORMAT` | `"json"` | `json` or `verbose_json` (LiteLLM models). |
 | `STT_TIMEOUT_SECONDS` | `120` | Per call. |
-| `STT_PRICE_PER_MINUTE` | `0.0` | Used when LiteLLM has no price (always for Sarvam). |
+| `STT_PRICE_PER_MINUTE` | `0.0` | Overrides the built-in price (LiteLLM's cost map, or Sarvam's pay-as-you-go ₹0.49 a minute), in the provider's currency: rupees for Sarvam, US dollars otherwise. Set it for a Sarvam Pro, Growth or Business plan. |
 | `EXTRACTION_MODEL` | `""` | Chat model for form extraction and translation, e.g. `openai/gpt-4o-mini`, `bedrock/converse/<model>`. |
 | `EXTRACTION_API_KEY`, `_BASE_URL`, `_API_VERSION` | `""` | As for `STT_*`. Bedrock uses the AWS settings instead of a key. |
 | `EXTRACTION_TIMEOUT_SECONDS` | `120` | Per call. |
 | `EXTRACTION_RESPONSE_FORMAT` | `"json_schema"` | `json_schema` (strict) or `json_object`. |
 | `EXTRACTION_MAX_COMPLETION_TOKENS` | `4096` | Also caps a translation, so keep it large enough for long transcripts. |
-| `EXTRACTION_INPUT_PRICE_PER_MILLION`, `EXTRACTION_OUTPUT_PRICE_PER_MILLION` | `0.0` | Used when LiteLLM reports no cost. |
+| `EXTRACTION_INPUT_PRICE_PER_MILLION`, `EXTRACTION_OUTPUT_PRICE_PER_MILLION` | `0.0` | US dollars per million tokens, used when LiteLLM reports no cost. |
 | `LANGUAGES` | `""` | Spoken languages users may pick, e.g. `ml,ta,hi,en`. See [Languages](#languages). |
 | `AWS_REGION_NAME`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | `""` | Bedrock models only (env `CARE_SCRIBE_AWS_*`). Sent with each call; Care's own AWS settings are never used for models. |
 
-Keep every price in one currency; the reported total adds them up.
+Each cost stays in the currency its provider bills in (rupees for Sarvam, US
+dollars otherwise) and is never converted, so a session's `usage` reports
+cost per currency, e.g. `"cost": {"INR": 2.89, "USD": 0.0123}`.
 [`.env.example`](.env.example) shows a working combination.
 
 ### Example combinations

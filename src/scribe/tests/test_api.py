@@ -118,6 +118,15 @@ class SessionAPITests(ScribeAPITestCase):
         UsageEvent.objects.create(
             session=session, function="stt", audio_seconds=12.5, cost="0.000385"
         )
+        # Sarvam bills in rupees; its cost is never converted or added to dollars.
+        for seconds in (20, 10):
+            UsageEvent.objects.create(
+                session=session,
+                function="stt",
+                audio_seconds=seconds,
+                cost=str(seconds / 60 * 0.49),
+                currency="INR",
+            )
         UsageEvent.objects.create(
             session=session, function="translation", input_tokens=300, cost="0.0001"
         )
@@ -136,21 +145,25 @@ class SessionAPITests(ScribeAPITestCase):
             cost="0.001",
         )
         usage = self.client.get(self.url(session)).data["usage"]
-        self.assertEqual(usage["cost"], 0.003485)
+        self.assertEqual(usage["cost"], {"INR": 0.245, "USD": 0.003485})
         self.assertEqual(usage["total_tokens"], 2100)
-        self.assertEqual(usage["audio_seconds"], 12.5)
-        self.assertEqual(usage["pages"], 0)
+        self.assertEqual(usage["audio_seconds"], 42.5)
+        self.assertNotIn("pages", usage)
         self.assertEqual(
             usage["by_function"],
             {
-                "stt": {"cost": 0.000385, "total_tokens": 0, "audio_seconds": 12.5},
+                "stt": {
+                    "cost": {"INR": 0.245, "USD": 0.000385},
+                    "total_tokens": 0,
+                    "audio_seconds": 42.5,
+                },
                 "translation": {
-                    "cost": 0.0001,
+                    "cost": {"USD": 0.0001},
                     "total_tokens": 300,
                     "audio_seconds": 0.0,
                 },
                 "extraction": {
-                    "cost": 0.003,
+                    "cost": {"USD": 0.003},
                     "total_tokens": 1800,
                     "audio_seconds": 0.0,
                 },
@@ -159,7 +172,7 @@ class SessionAPITests(ScribeAPITestCase):
 
     def test_unprocessed_session_reports_zero_usage(self):
         usage = self.client.get(self.url(self.api_session())).data["usage"]
-        self.assertEqual(usage["cost"], 0)
+        self.assertEqual(usage["cost"], {})
         self.assertEqual(usage["total_tokens"], 0)
         self.assertEqual(usage["by_function"], {})
 

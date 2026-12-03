@@ -10,6 +10,7 @@ from django.utils import timezone
 
 from scribe.full_recording import RecordingAssemblyError, full_recording
 from scribe.llm import (
+    OutputTruncated,
     PipelineNotConfigured,
     TranscriptResult,
     get_pipeline,
@@ -144,8 +145,15 @@ def error_code(error, default):
         if isinstance(error, PipelineNotConfigured)
         else "recording_assembly_failed"
         if isinstance(error, RecordingAssemblyError)
+        else "output_truncated"
+        if isinstance(error, OutputTruncated)
         else default
     )
+
+
+def record_failed_call(session_id, run, error):
+    """A model call that failed after the provider answered is still paid for."""
+    record_usage(session_id, run, getattr(error, "usage", None))
 
 
 def transcribe_run(run, session, scribe):
@@ -197,6 +205,7 @@ def make_english(run, session, scribe, result):
         text, usage = scribe.translate_to_english(result.text, session.language)
     except Exception as error:
         logger.warning("Run %s translation failed: %s", run.pk, type(error).__name__)
+        record_failed_call(run.session_id, run, error)
         fail_remaining(run, error_code(error, "translation_failed"))
         return None
     record_usage(run.session_id, run, usage)
@@ -254,6 +263,7 @@ def process_run(run_id):
                 values = {"result": data, "status": status, "errors": errors}
             except Exception as error:
                 logger.warning("Output %s failed: %s", output.pk, type(error).__name__)
+                record_failed_call(run.session_id, run, error)
                 values = {
                     "status": Output.Status.FAILURE,
                     "errors": [
@@ -273,6 +283,7 @@ def process_run(run_id):
         finalize(run)
     except Exception as error:
         logger.warning("Run %s failed: %s", run.pk, type(error).__name__)
+        record_failed_call(run.session_id, run, error)
         fail_remaining(run, error_code(error, "transcription_failed"))
 
 
