@@ -3,7 +3,8 @@
 A [Care](https://github.com/ohcnetwork/care) plugin that turns a recorded
 consultation into an **English transcript** and **filled form fields**, for
 the clinician to review. It is the backend of the Filly frontend plugin
-(`care_filly_fe`).
+(`care_filly_fe`) in deployments that set Filly's `FILLY_BACKEND` to
+`scribe`; without it, Filly uses care_filly and Medispeak.
 
 The plugin runs inside Care's backend and Celery worker, uses Care's database
 and patient bucket, and is served at `/api/scribe/`. Every request
@@ -142,7 +143,7 @@ offered as well.
   and clears Care's cached copy. Care runs `migrate` whenever Celery (dev) or
   Beat (prod) starts, so restarting them applies a change.
 - **Scribe enforces it.** Creating a session with a language that is not in
-  the list (or `auto`) is refused with 400. `config/` reports the list.
+  the list (or `auto`) is refused with 400.
 - **Filly's own setting is the backup.** With `LANGUAGES` empty, Scribe
   neither writes nor checks anything, and Filly uses its plug config's
   `FILLY_LANGUAGES` as an admin left it, then its `REACT_FILLY_LANGUAGES`
@@ -180,16 +181,19 @@ own sessions (another user's session is 404).
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `config/` | `{"enabled": true, "languages": [...]}`: whether both models are set, and the `LANGUAGES` list. |
+| GET | `healthz/` | `{"ok": true}` when both models are set, `{"ok": false}` otherwise. Filly offers recording only on `true`. |
 | POST | `sessions/` | Create: `{facility_id, fields, language?, mode?}` → 201. `fields` is the open form's fields, at least one; without them it is 400 and nothing is created. |
 | GET | `sessions/{id}/` | Poll: 202 while working, 206 partial, 200 done or failed. |
 | POST | `sessions/{id}/audio/segments/` | Multipart `seq`, `segment`. |
 | POST | `sessions/{id}/commit/` | Start processing → 202. |
 | POST | `sessions/{id}/retry/` | `{"scope": "transcription"}` or `{"scope": "structuring", "transcript"?}` → 202. |
 
-Errors are `{"detail": …}`, with a `code` where the frontend acts on it
-(e.g. `audio_upload_failed`, `session_expired`, `retry_limit_exceeded`,
-`audio_deleted`). Sessions expire after 24 hours. With `AUDIO_RETENTION_DAYS`
+Errors are `{"error": {"code": …, "message": …}}`, the envelope Filly reads
+(as it did from care_filly and Medispeak); a validation error adds `details`,
+the messages per field, and its code is `validation_error`. Care's own
+refusals keep their status and code (e.g. 403 `token_not_valid`). Codes the
+frontend acts on include `audio_upload_failed`, `session_expired`,
+`retry_limit_exceeded` and `audio_deleted`. Sessions expire after 24 hours. With `AUDIO_RETENTION_DAYS`
 set, a session's audio files are deleted that many days after it was created;
 its transcript, outputs and usage are kept.
 
@@ -207,8 +211,9 @@ uvx ruff check src && uvx ruff format --check src
 node --test scripts/test-care-client.mjs
 ```
 
-The last one checks the `care_filly_fe` client against mocked responses and
-needs that repository checked out next to this one.
+The last one checks the `care_filly_fe` client against mocked responses, with
+`FILLY_BACKEND=scribe` and without it (care_filly and Medispeak), and needs
+that repository checked out next to this one.
 
 - [docs/SETUP.md](docs/SETUP.md): local setup and troubleshooting
 - [docs/TECHNICAL.md](docs/TECHNICAL.md): design, data model, processing

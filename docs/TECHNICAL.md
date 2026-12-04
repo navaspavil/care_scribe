@@ -343,8 +343,9 @@ fake pipeline, so no test reaches a provider. Tasks are scheduled on commit:
 use `captureOnCommitCallbacks` and patch the publishers.
 
 `scripts/test-care-client.mjs` bundles the `care_filly_fe` client and checks
-its calls (paths, Care token, expired-token retry, errors, polling) against
-mocked responses. It is a contract test, not an integration test.
+its calls with `FILLY_BACKEND=scribe` (paths, Care token, error envelope,
+polling), and that without it the client keeps calling care_filly and
+Medispeak, against mocked responses. It is a contract test, not an integration test.
 
 ## Known limits
 

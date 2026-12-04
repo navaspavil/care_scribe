@@ -90,11 +90,11 @@ class CreateRequestSerializer(serializers.Serializer):
     )
 
     def validate_fields(self, value):
-        # Checked here, not with allow_empty=False: that nests the message
-        # under non_field_errors, and Filly reads only {"fields": [message]}.
-        # Filly sends [] when the open form has nothing it can fill.
+        # Filly sends [] when the open form has nothing it can fill. Checked
+        # here, not with allow_empty=False, which nests the message under
+        # non_field_errors.
         if not value:
-            raise serializers.ValidationError(NO_FIELDS, code="fields_required")
+            raise serializers.ValidationError(NO_FIELDS)
         return value
 
     def validate_language(self, value):

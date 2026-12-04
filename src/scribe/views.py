@@ -3,7 +3,8 @@
 Care authenticates every call (its REST framework defaults; Filly sends the
 user's Care token), and these views set none of their own. Scribe only checks
 permissions: a user sees only their own sessions, and only while they hold
-can_use_filly in the session's facility.
+can_use_filly in the session's facility. Errors use the envelope in
+errors.py.
 """
 
 from care.facility.models import Facility
@@ -17,8 +18,7 @@ from rest_framework.views import APIView
 from rest_framework.viewsets import GenericViewSet
 
 from scribe.checks import missing_models
-from scribe.errors import ScribeError
-from scribe.languages import configured_languages
+from scribe.errors import EnvelopeErrors, ScribeError
 from scribe.models import Session
 from scribe.serializers import (
     CreateRequestSerializer,
@@ -39,16 +39,14 @@ from scribe.services import (
 POLL_STATUS = {"completed": 200, "failed": 200, "partial": 206}
 
 
-class ConfigView(APIView):
-    """What the frontend needs before it offers recording. No secrets."""
+class HealthView(EnvelopeErrors, APIView):
+    """Whether Scribe can take recordings: both models are set. No secrets."""
 
     def get(self, request):
-        return Response(
-            {"enabled": not missing_models(), "languages": configured_languages()}
-        )
+        return Response({"ok": not missing_models()})
 
 
-class ScribeSessionViewSet(GenericViewSet):
+class ScribeSessionViewSet(EnvelopeErrors, GenericViewSet):
     lookup_field = "external_id"
     parser_classes = [JSONParser]
 

@@ -44,16 +44,11 @@ class LanguageSettingTests(ScribeAPITestCase):
             self.assertEqual(configured_languages(), ["ml", "en"])
         plugin_settings.reload()
 
-    def test_config_reports_the_languages(self):
-        with override_plugin(LANGUAGES="ml,en"):
-            response = self.client.get("/api/scribe/config/")
-        self.assertEqual(response.data["languages"], ["ml", "en"])
-
     def test_sessions_accept_only_enabled_languages_and_auto_detect(self):
         with override_plugin(LANGUAGES="ml,en"):
             refused = self.create("ta")
             self.assertEqual(refused.status_code, 400)
-            self.assertIn("ta", str(refused.data["language"][0]))
+            self.assertIn("ta", refused.data["error"]["message"])
             self.assertFalse(Session.objects.exists())
             self.assertEqual(self.create("ml").status_code, 201)
             self.assertEqual(self.create("auto").status_code, 201)

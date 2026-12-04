@@ -174,7 +174,7 @@ class FullRecordingTests(ScribeAPITestCase):
                 AudioSegment.objects.filter(pk=segment.pk).update(**values)
                 response = self.retry()
                 self.assertEqual(response.status_code, status)
-                self.assertEqual(response.data["code"], code)
+                self.assertEqual(response.data["error"]["code"], code)
                 self.assertTrue(
                     Transcript.objects.filter(session=self.session).exists()
                 )
@@ -273,8 +273,10 @@ class FullRecordingTests(ScribeAPITestCase):
         self.assertEqual(
             response.data,
             {
-                "detail": "Full-recording retry limit reached",
-                "code": "retry_limit_exceeded",
+                "error": {
+                    "code": "retry_limit_exceeded",
+                    "message": "Full-recording retry limit reached",
+                }
             },
         )
         self.assertEqual(self.session.runs.count(), 3)
@@ -293,7 +295,7 @@ class FullRecordingTests(ScribeAPITestCase):
             with self.subTest(body=body):
                 response = self.retry(body)
                 self.assertEqual(response.status_code, 400, response.data)
-                self.assertEqual(response.data["code"], "validation_error")
+                self.assertEqual(response.data["error"]["code"], "validation_error")
         self.assertFalse(self.session.runs.exists())
         self.assertEqual(self.retry({"scope": "transcription"}).status_code, 202)
         self.assertEqual(self.client.get(self.url(self.session)).status_code, 202)

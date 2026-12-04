@@ -525,7 +525,7 @@ class StreamingAPITests(ScribeAPITestCase):
         )
         response = self.send(0, b"other")
         self.assertEqual(response.status_code, 410)
-        self.assertEqual(response.data["code"], "session_expired")
+        self.assertEqual(response.data["error"]["code"], "session_expired")
 
     def test_replacement_rollback_preserves_original_blob(self):
         self.store(self.session, 0, b"original")

@@ -41,11 +41,11 @@ class AccessTests(ScribeAPITestCase):
             ).status_code,
             403,
         )
-        self.assertEqual(anonymous.get("/api/scribe/config/").status_code, 403)
+        self.assertEqual(anonymous.get("/api/scribe/healthz/").status_code, 403)
         anonymous.credentials(HTTP_AUTHORIZATION="Bearer not-a-care-token")
         response = anonymous.get(self.url(session))
         self.assertEqual(response.status_code, 403)
-        self.assertEqual(response.data["code"], "token_not_valid")
+        self.assertEqual(response.data["error"]["code"], "token_not_valid")
         self.assertEqual(Session.objects.count(), 1)
 
     def test_user_without_can_use_filly_is_refused(self):
@@ -107,15 +107,9 @@ class AccessTests(ScribeAPITestCase):
     def test_malformed_session_id_is_not_found(self):
         self.assertEqual(self.client.get(f"{ROOT}/not-a-uuid/").status_code, 404)
 
-    def test_config_reports_whether_models_are_set(self):
-        self.assertEqual(
-            self.client.get("/api/scribe/config/").data,
-            {"enabled": False, "languages": []},
-        )
+    def test_healthz_reports_whether_models_are_set(self):
+        self.assertEqual(self.client.get("/api/scribe/healthz/").data, {"ok": False})
         with override_plugin(
             STT_MODEL="groq/whisper-large-v3", EXTRACTION_MODEL="openai/gpt-4o-mini"
         ):
-            self.assertEqual(
-                self.client.get("/api/scribe/config/").data,
-                {"enabled": True, "languages": []},
-            )
+            self.assertEqual(self.client.get("/api/scribe/healthz/").data, {"ok": True})

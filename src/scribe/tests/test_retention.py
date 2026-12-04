@@ -109,7 +109,7 @@ class RetentionTests(ScribeAPITestCase):
                 self.url(session, "retry/"), body, format="json"
             )
             self.assertEqual(response.status_code, 410)
-            self.assertEqual(response.data["code"], "audio_deleted")
+            self.assertEqual(response.data["error"]["code"], "audio_deleted")
         self.assertFalse(session.runs.exists())
         response = self.client.post(
             self.url(session, "retry/"), {"scope": "structuring"}, format="json"

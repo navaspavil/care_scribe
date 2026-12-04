@@ -64,7 +64,7 @@ docker compose exec backend python manage.py check
 ```
 
 Without both models, it warns `scribe.W001` and `GET
-/api/scribe/config/` returns `{"enabled": false}`, so the frontend
+/api/scribe/healthz/` returns `{"ok": false}`, so the frontend
 offers no recording.
 
 `CARE_SCRIBE_LANGUAGES` sets the languages in Filly's picker. It reaches Filly
@@ -80,28 +80,39 @@ Facility Admin and Administrator roles when Care syncs roles at start-up.
 
 ## 4. Frontend
 
-Install `care_filly_fe` in care_fe as its README describes. It needs no Scribe
-URL: it calls `/api/scribe/` on Care's API origin with the user's Care
-token. Each user enables Filly in their user menu's **Filly** page.
+Install `care_filly_fe` in care_fe as its README describes, and point it at
+Scribe: Filly talks to care_filly and Medispeak unless its `FILLY_BACKEND` is
+`scribe`. Set it in Filly's plug config (no rebuild):
+
+```json
+{ "name": "care_filly_fe", "config": { "FILLY_BACKEND": "scribe" } }
+```
+
+or, for a local build, `REACT_FILLY_BACKEND=scribe` in care_filly_fe's `.env`
+(rebuild after). Filly then needs no Scribe URL: it calls `/api/scribe/` on
+Care's API origin with the user's Care token. Each user enables Filly in
+their user menu's **Filly** page.
 
 ## Checks
 
 | What | How |
 | --- | --- |
-| Plugin is loaded | `GET /api/scribe/config/` with a Care token returns `{"enabled": …}` (403 without a token, 404 if not installed) |
+| Plugin is loaded | `GET /api/scribe/healthz/` with a Care token returns `{"ok": …}` (403 without a token, 404 if not installed) |
 | Tables exist | `care_scribe_*` tables after `migrate` |
 | Workers run | `docker compose logs celery` shows `scribe: relay segments` (every 2 s) and `scribe: relay outbox` (every 5 s) |
 | Tests | `docker compose exec backend python manage.py test scribe --settings=config.settings.test --keepdb` |
 
 ## Troubleshooting
 
-- **Filly says the service is not available.** `config/` returned 404 (plugin
-  not loaded: check the compose files and `ADDITIONAL_PLUGS`) or
-  `{"enabled": false}` (a model is not set).
+- **Filly says the service is not available.** `healthz/` returned 404
+  (plugin not loaded: check the compose files and `ADDITIONAL_PLUGS`) or
+  `{"ok": false}` (a model is not set). If the message names care_filly, or
+  the browser calls `/api/care_filly/`, Filly's `FILLY_BACKEND` is not
+  `scribe`.
 - **403 when creating a session.** The user lacks `can_use_filly` in that
-  facility, or the Care token expired. An expired token's 403 has
-  `"code": "token_not_valid"`, and the frontend retries once with the
-  refreshed token.
+  facility, or the Care token expired: its error's code is `token_not_valid`.
+  care_fe refreshes the token every 5 minutes and Filly reads it on each
+  call, so an expired one usually means the user's Care login ended.
 - **"Open a form with questions Filly can fill before recording."** Creating
   a session returned 400 because Filly sent no fields: the open form has no
   question Filly can fill, or Filly could not read the form.

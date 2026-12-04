@@ -1,6 +1,7 @@
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
+from uuid import uuid4
 
 from django.utils import timezone
 
@@ -40,8 +41,10 @@ class SessionAPITests(ScribeAPITestCase):
         self.assertEqual(
             response.data,
             {
-                "detail": "No audio uploaded for this session",
-                "code": "audio_upload_failed",
+                "error": {
+                    "code": "audio_upload_failed",
+                    "message": "No audio uploaded for this session",
+                }
             },
         )
         self.assertEqual(
@@ -51,7 +54,7 @@ class SessionAPITests(ScribeAPITestCase):
             self.assertEqual(self.upload(session, 0, b"123").status_code, 200)
             response = self.upload(session, 1, b"45")
             self.assertEqual(response.status_code, 400)
-            self.assertEqual(response.data["code"], "audio_upload_failed")
+            self.assertEqual(response.data["error"]["code"], "audio_upload_failed")
         self.assertEqual(AudioSegment.objects.filter(session=session).count(), 1)
 
     def test_invalid_create_payloads_create_nothing(self):
@@ -79,7 +82,16 @@ class SessionAPITests(ScribeAPITestCase):
             with self.subTest(data=data):
                 response = self.client.post(f"{ROOT}/", data, format="json")
                 self.assertEqual(response.status_code, 400, response.data)
-                self.assertEqual(response.data, {"fields": [NO_FIELDS]})
+                self.assertEqual(
+                    response.data,
+                    {
+                        "error": {
+                            "code": "validation_error",
+                            "message": NO_FIELDS,
+                            "details": {"fields": [NO_FIELDS]},
+                        }
+                    },
+                )
         self.assertFalse(Session.objects.exists())
         created = self.client.post(
             f"{ROOT}/",
@@ -92,6 +104,48 @@ class SessionAPITests(ScribeAPITestCase):
             ["transcript", "form"],
         )
 
+    def test_errors_use_the_envelope_filly_reads(self):
+        facility_id = str(self.facility.external_id)
+        nested = self.client.post(
+            f"{ROOT}/",
+            {
+                "facility_id": facility_id,
+                "fields": [{"key": "a", "type": "string"}, {"key": "b"}],
+            },
+            format="json",
+        )
+        self.assertEqual(nested.status_code, 400)
+        self.assertEqual(
+            nested.data["error"],
+            {
+                "code": "validation_error",
+                "message": "This field is required.",
+                "details": {"fields": [{}, {"type": ["This field is required."]}]},
+            },
+        )
+        unknown = self.client.get(f"{ROOT}/{uuid4()}/")
+        self.assertEqual(unknown.status_code, 404)
+        self.assertEqual(unknown.data["error"]["code"], "not_found")
+        with patch("scribe.security.ScribeAccess.can_use_filly", return_value=False):
+            refused = self.client.post(
+                f"{ROOT}/",
+                {
+                    "facility_id": facility_id,
+                    "fields": [{"key": "a", "type": "string"}],
+                },
+                format="json",
+            )
+        self.assertEqual(refused.status_code, 403)
+        self.assertEqual(
+            refused.data,
+            {
+                "error": {
+                    "code": "permission_denied",
+                    "message": "You do not have permission to use Scribe in this facility",
+                }
+            },
+        )
+
     def test_expiry_and_terminal_http_codes(self):
         session = self.api_session()
         Session.objects.filter(pk=session.pk).update(
@@ -99,7 +153,7 @@ class SessionAPITests(ScribeAPITestCase):
         )
         response = self.upload(session, 0)
         self.assertEqual(response.status_code, 410)
-        self.assertEqual(response.data["code"], "session_expired")
+        self.assertEqual(response.data["error"]["code"], "session_expired")
         self.assertEqual(
             self.client.post(self.url(session, "commit/")).status_code, 410
         )

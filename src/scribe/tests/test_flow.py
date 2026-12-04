@@ -423,8 +423,10 @@ class FlowTests(ScribeAPITestCase):
         self.assertEqual(
             response.data,
             {
-                "detail": "transcript cannot be supplied with scope=transcription",
-                "code": "validation_error",
+                "error": {
+                    "code": "validation_error",
+                    "message": "transcript cannot be supplied with scope=transcription",
+                }
             },
         )
         response = self.retry(session, {"scope": "transcription"})
@@ -511,7 +513,7 @@ class FlowTests(ScribeAPITestCase):
             with self.subTest(index=index):
                 response = self.retry(session, body)
                 self.assertEqual(response.status_code, 400, response.data)
-                self.assertEqual(response.data["code"], "validation_error")
+                self.assertEqual(response.data["error"]["code"], "validation_error")
         session.refresh_from_db()
         self.assertEqual(session.status, "completed")
         self.assertEqual(session.transcript.text, "Original text")
@@ -566,7 +568,7 @@ class FlowTests(ScribeAPITestCase):
             session, {"scope": "structuring", "transcript": "Correction"}
         )
         self.assertEqual(response.status_code, 429)
-        self.assertEqual(response.data["code"], "retry_limit_exceeded")
+        self.assertEqual(response.data["error"]["code"], "retry_limit_exceeded")
 
     def test_structuring_retry_limit_and_maximum_text_length(self):
         session = self.finished_session()
@@ -582,8 +584,10 @@ class FlowTests(ScribeAPITestCase):
         self.assertEqual(
             response.data,
             {
-                "detail": "Structuring retry limit reached",
-                "code": "retry_limit_exceeded",
+                "error": {
+                    "code": "retry_limit_exceeded",
+                    "message": "Structuring retry limit reached",
+                }
             },
         )
         self.assertEqual(session.runs.count(), 3)
@@ -640,4 +644,4 @@ class FlowTests(ScribeAPITestCase):
         session.outputs.filter(output_type="form").update(attempt=3)
         response = self.retry(session, {"scope": "transcription"})
         self.assertEqual(response.status_code, 429)
-        self.assertEqual(response.data["code"], "retry_limit_exceeded")
+        self.assertEqual(response.data["error"]["code"], "retry_limit_exceeded")
