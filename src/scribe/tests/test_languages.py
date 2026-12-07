@@ -51,7 +51,12 @@ class LanguageSettingTests(ScribeAPITestCase):
             self.assertIn("ta", refused.data["error"]["message"])
             self.assertFalse(Session.objects.exists())
             self.assertEqual(self.create("ml").status_code, 201)
-            self.assertEqual(self.create("auto").status_code, 201)
+            self.assertEqual(Session.objects.get().language, "ml")
+            auto = self.create("auto")
+            self.assertEqual(auto.status_code, 201)
+            # Auto-detect is no language: the segments' detected one is used.
+            self.assertIsNone(auto.data["language"])
+            self.assertIsNone(Session.objects.get(external_id=auto.data["id"]).language)
 
     def test_without_a_list_any_language_is_accepted(self):
         self.assertEqual(self.create("ta").status_code, 201)

@@ -19,6 +19,7 @@ from rest_framework.viewsets import GenericViewSet
 
 from scribe.checks import missing_models
 from scribe.errors import EnvelopeErrors, ScribeError
+from scribe.languages import AUTO_DETECT
 from scribe.models import Session
 from scribe.serializers import (
     CreateRequestSerializer,
@@ -83,7 +84,9 @@ class ScribeSessionViewSet(EnvelopeErrors, GenericViewSet):
         self.authorize(data["facility_id"])
         outputs = [{"type": "transcript"}, {"type": "form", "fields": data["fields"]}]
         payload = {"outputs": outputs, "mode": data["mode"]}
-        if data.get("language"):
+        # Auto-detect names no language: the session's stays empty, and the
+        # language the segments detect is used.
+        if data.get("language") and data["language"][0] != AUTO_DETECT:
             payload["language_hint"] = data["language"][0]
         serializer = CreateSessionSerializer(data=payload)
         serializer.is_valid(raise_exception=True)

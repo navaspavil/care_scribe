@@ -248,7 +248,13 @@ expiry only stops further uploads and commits.
    transcript would have a gap the clinician cannot see. The poll still
    shows the text of the other segments.
 6. **Extract.** One call per form output, validated against the form's JSON
-   Schema, with one repair call when it does not match.
+   Schema, with one repair call when it does not match. Providers without
+   native structured outputs (Bedrock, for most models) take the schema as a
+   tool definition and do not hold the answer to its enums or bounds, so each
+   field's description also spells out its allowed values and bounds, and the
+   repair request names every failing field with what it allows. Neither
+   repeats a value from the answer. A form field the repair answer leaves out
+   keeps the first answer's value.
 7. **Poll.** The frontend reads the session until it is `completed`,
    `partial` or `failed`.
 

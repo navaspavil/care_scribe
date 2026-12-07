@@ -23,7 +23,7 @@ import soundfile
 from django.utils.module_loading import import_string
 
 from scribe import sarvam
-from scribe.schema import build_schemas, parse_json, validate_output
+from scribe.schema import build_schemas, parse_json, repair_hints, validate_output
 from scribe.settings import plugin_settings
 
 
@@ -461,23 +461,36 @@ class LiteLLMPipeline:
         data, usage = self.complete(messages, model_schema)
         errors = validate_output(data, validation_schema)
         if errors:
+            # Told only that a rule failed, a model repeats the same answer,
+            # so each failing field is named with what it allows.
+            hints = "\n".join(
+                f"- {hint}" for hint in repair_hints(data, validation_schema)
+            )
             messages.extend(
                 [
                     {"role": "assistant", "content": json.dumps(data)},
                     {
                         "role": "user",
                         "content": "Repair the JSON using only supported transcript "
-                        "facts. Use null rather than inventing a value. Validation "
-                        "errors: " + json.dumps(errors),
+                        "facts. Use null rather than inventing a value. Return the "
+                        "whole object, every field, with these corrected:\n" + hints,
                     },
                 ]
             )
             try:
-                data, repair = self.complete(messages, model_schema)
+                repaired, repair = self.complete(messages, model_schema)
             except Exception as error:
                 # The first answer is paid for, whatever happens to the repair.
                 error.usage = add_usage(usage, getattr(error, "usage", None) or {})
                 raise
             usage = add_usage(usage, repair)
+            # A model may send back only the fields it corrected. A form field
+            # it leaves out keeps the first answer's value; a key that is not
+            # a field stays out.
+            fields = validation_schema["properties"]
+            data = {
+                **{key: value for key, value in data.items() if key in fields},
+                **repaired,
+            }
             errors = validate_output(data, validation_schema)
         return OutputResult(data, valid=not errors, errors=errors, usage=usage)

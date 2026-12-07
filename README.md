@@ -143,7 +143,8 @@ offered as well.
   and clears Care's cached copy. Care runs `migrate` whenever Celery (dev) or
   Beat (prod) starts, so restarting them applies a change.
 - **Scribe enforces it.** Creating a session with a language that is not in
-  the list (or `auto`) is refused with 400.
+  the list (or `auto`) is refused with 400. With `auto` the session's
+  language stays empty and the language the segments detect is used.
 - **Filly's own setting is the backup.** With `LANGUAGES` empty, Scribe
   neither writes nor checks anything, and Filly uses its plug config's
   `FILLY_LANGUAGES` as an admin left it, then its `REACT_FILLY_LANGUAGES`

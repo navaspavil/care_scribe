@@ -367,7 +367,7 @@ class FlowTests(ScribeAPITestCase):
             ({}, None, None),
             ({"language": None}, None, None),
             ({"language": []}, None, None),
-            ({"language": ["auto"]}, "auto", None),
+            ({"language": ["auto"]}, None, None),
             ({"language": ["ml"]}, "ml", "ml"),
             ({"language": ["ml-IN"]}, "ml-IN", "ml"),
             ({"language": ["hi"]}, "hi", "hi"),

@@ -276,7 +276,10 @@ class ProviderContractTests(ProviderSDKMixin, ScribeTestMixin, SimpleTestCase):
             body["messages"], [{"role": "user", "content": "Care by Nurse."}]
         )
         prop = body["response_format"]["json_schema"]["schema"]["properties"]["care"]
-        self.assertEqual(prop["description"], declaration["fields"][0]["description"])
+        self.assertEqual(
+            prop["description"],
+            'Only extract explicitly stated care.; Allowed values: "Nurse", null',
+        )
         self.assertEqual(prop["enum"], ["Nurse", None])
         self.assertEqual(
             json.dumps(self.requests[0]).count("Only extract explicitly stated care."),
@@ -368,16 +371,86 @@ class ProviderContractTests(ProviderSDKMixin, ScribeTestMixin, SimpleTestCase):
         self.assertEqual(len(self.requests), 2)
         body = self.requests[1]
         self.assertEqual(len(body["messages"]), 3)
-        self.assertIn("minimum", body["messages"][-1]["content"])
+        self.assertIn('"days": the minimum is 0', body["messages"][-1]["content"])
         self.assertEqual(
             body["messages"][0], {"role": "user", "content": "Symptoms for four days."}
         )
 
+    def test_repair_names_the_allowed_values(self):
+        # Without native structured outputs (Bedrock, for most models) the
+        # schema's enums are only a hint, so the repair must say what is
+        # allowed: Filly's yes/no questions take "true"/"false", not "yes".
+        filly_form = {
+            "type": "form",
+            "fields": [
+                {
+                    "key": "Fever",
+                    "type": "single_select",
+                    "enum": ["true", "false", "not_mentioned"],
+                },
+                {"key": "Sites", "type": "multi_select", "enum": ["left", "right"]},
+                {"key": "Pulse", "type": "number", "maximum": 300},
+            ],
+        }
+        self.mock_sdk(
+            [
+                completion(
+                    {"Fever": "yes", "Sites": ["left", "both"], "Pulse": "ninety"}
+                ),
+                completion({"Fever": "true", "Sites": ["left"], "Pulse": 90}),
+            ]
+        )
+        result = LiteLLMPipeline().structure("Synthetic transcript", filly_form)
+        self.assertTrue(result.valid)
+        request = self.requests[1]["messages"][-1]["content"]
+        self.assertIn(
+            '"Fever": must be one of ["true", "false", "not_mentioned", null]', request
+        )
+        self.assertIn('"Sites" item 1: must be one of ["left", "right"]', request)
+        self.assertIn('"Pulse": must be a number or null', request)
+        # The answer's own values are not repeated.
+        for value in ("yes", "both", "ninety"):
+            self.assertNotIn(f'"{value}"', request)
+
+    def test_repair_names_unknown_fields_and_broken_embedded_json(self):
+        self.mock_sdk(
+            [
+                completion({"complaint": '[{"a":', "Temperature": 101}),
+                completion({"complaint": "[]"}),
+            ]
+        )
+        result = LiteLLMPipeline().structure("Synthetic transcript", FORM)
+        self.assertTrue(result.valid)
+        request = self.requests[1]["messages"][-1]["content"]
+        self.assertIn('"Temperature": not a field of this form', request)
+        self.assertIn('"complaint": JSON that does not parse', request)
+
+    def test_a_repair_with_only_the_corrected_fields_keeps_the_others(self):
+        # Seen on Bedrock: asked to fix one field, the model sent back that
+        # field alone, which would have emptied the rest of the form.
+        self.mock_sdk(
+            [
+                completion({"complaint": "Cough", "severity": "other", "extra": 1}),
+                completion({"severity": "mild"}),
+            ]
+        )
+        result = LiteLLMPipeline().structure("Synthetic transcript", FORM)
+        self.assertTrue(result.valid)
+        self.assertEqual(result.data, {"complaint": "Cough", "severity": "mild"})
+        self.assertIn(
+            "Return the whole object", self.requests[1]["messages"][-1]["content"]
+        )
+
     def test_second_invalid_result_is_partial_without_third_call(self):
-        self.mock_sdk([completion({"severity": "other"}), completion({"days": -2})])
+        self.mock_sdk(
+            [
+                completion({"severity": "other"}),
+                completion({"severity": None, "days": -2}),
+            ]
+        )
         result = LiteLLMPipeline().structure("Synthetic transcript", FORM)
         self.assertFalse(result.valid)
-        self.assertEqual(result.data, {"days": -2})
+        self.assertEqual(result.data, {"severity": None, "days": -2})
         self.assertEqual(result.errors[0]["rule"], "minimum")
         self.assertNotIn("-2", str(result.errors))
         self.assertEqual(len(self.requests), 2)
@@ -896,7 +969,8 @@ class SchemaTests(SimpleTestCase):
                 schema["properties"]["unlabelled"]["description"], "unlabelled"
             )
             self.assertEqual(
-                schema["properties"]["choice"]["description"], "Keep verbatim."
+                schema["properties"]["choice"]["description"],
+                'Keep verbatim.; Allowed values: "A", "B", null',
             )
             self.assertEqual(schema["properties"]["choice"]["enum"], ["A", "B", None])
         self.assertEqual(local["required"], [])
@@ -931,6 +1005,10 @@ class SchemaTests(SimpleTestCase):
         self.assertEqual(local["properties"]["days"]["minimum"], 0)
         self.assertNotIn("minimum", model["properties"]["days"])
         self.assertIn("Minimum: 0", model["properties"]["days"]["description"])
+        self.assertIn(
+            'Allowed items: "left", "right"',
+            model["properties"]["sites"]["description"],
+        )
         self.assertIn(
             "presenting complaint", model["properties"]["complaint"]["description"]
         )
