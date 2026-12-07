@@ -1,8 +1,8 @@
 """How the Scribe API reports a request it refuses or cannot complete.
 
 Every error is {"error": {"code": ..., "message": ...}}: the envelope the
-Filly frontend reads, as it did from care_filly and Medispeak. A validation
-error adds "details", the messages per field. Care's own refusals inside
+Filly frontend reads. A validation error adds "details", the messages per
+field. Care's own refusals inside
 these views (a missing or invalid token, a missing permission, an unknown
 session) are wrapped the same way, keeping Care's status and code.
 """

@@ -4,7 +4,7 @@
 
 ```mermaid
 flowchart LR
-    FE[care_fe + care_filly_fe] -->|Care token| API
+    FE[care_fe + Filly] -->|Care token| API
     subgraph Care backend
       API[scribe views<br>/api/scribe/] --> PG[(Care's PostgreSQL)]
       API --> S3[(Care's patient bucket<br>care_scribe/)]
@@ -347,11 +347,6 @@ for users, facilities and roles. They clear every `CARE_SCRIBE_*` variable,
 keep audio in a temporary folder, and replace provider calls with mocks or a
 fake pipeline, so no test reaches a provider. Tasks are scheduled on commit:
 use `captureOnCommitCallbacks` and patch the publishers.
-
-`scripts/test-care-client.mjs` bundles the `care_filly_fe` client and checks
-its calls with `FILLY_BACKEND=scribe` (paths, Care token, error envelope,
-polling), and that without it the client keeps calling care_filly and
-Medispeak, against mocked responses. It is a contract test, not an integration test.
 
 ## Known limits
 

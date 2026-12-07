@@ -1,7 +1,7 @@
 """Who may record: the can_use_filly permission, held in the session's facility.
 
-The permission keeps the name the Filly frontend already checks. This plugin
-replaces the care_filly backend, so the two must not be installed together.
+The permission keeps the name the Filly frontend already checks. Any other
+plugin that registers it must not be installed together with this one.
 """
 
 import enum

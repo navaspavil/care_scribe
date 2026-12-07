@@ -4,7 +4,7 @@ A [Care](https://github.com/ohcnetwork/care) plugin that turns a recorded
 consultation into an **English transcript** and **filled form fields**, for
 the clinician to review. It is the backend of the Filly frontend plugin
 (`care_filly_fe`) in deployments that set Filly's `FILLY_BACKEND` to
-`scribe`; without it, Filly uses care_filly and Medispeak.
+`scribe`.
 
 The plugin runs inside Care's backend and Celery worker, uses Care's database
 and patient bucket, and is served at `/api/scribe/`. Every request
@@ -60,8 +60,8 @@ plugs = [scribe_plug]
 ```
 
 > [!IMPORTANT]
-> Don't install the `care_filly` backend plugin together with this one. Both
-> register the `can_use_filly` permission.
+> Scribe registers the `can_use_filly` permission. Don't install it together
+> with any other plugin that registers the same permission.
 
 ### Local development (Care in Docker)
 
@@ -189,8 +189,8 @@ own sessions (another user's session is 404).
 | POST | `sessions/{id}/commit/` | Start processing → 202. |
 | POST | `sessions/{id}/retry/` | `{"scope": "transcription"}` or `{"scope": "structuring", "transcript"?}` → 202. |
 
-Errors are `{"error": {"code": …, "message": …}}`, the envelope Filly reads
-(as it did from care_filly and Medispeak); a validation error adds `details`,
+Errors are `{"error": {"code": …, "message": …}}`, the envelope Filly reads;
+a validation error adds `details`,
 the messages per field, and its code is `validation_error`. Care's own
 refusals keep their status and code (e.g. 403 `token_not_valid`). Codes the
 frontend acts on include `audio_upload_failed`, `session_expired`,
@@ -207,14 +207,6 @@ docker compose exec backend python manage.py test scribe --settings=config.setti
 ```bash
 uvx ruff check src && uvx ruff format --check src
 ```
-
-```bash
-node --test scripts/test-care-client.mjs
-```
-
-The last one checks the `care_filly_fe` client against mocked responses, with
-`FILLY_BACKEND=scribe` and without it (care_filly and Medispeak), and needs
-that repository checked out next to this one.
 
 - [docs/SETUP.md](docs/SETUP.md): local setup and troubleshooting
 - [docs/TECHNICAL.md](docs/TECHNICAL.md): design, data model, processing

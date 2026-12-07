@@ -81,8 +81,8 @@ Facility Admin and Administrator roles when Care syncs roles at start-up.
 ## 4. Frontend
 
 Install `care_filly_fe` in care_fe as its README describes, and point it at
-Scribe: Filly talks to care_filly and Medispeak unless its `FILLY_BACKEND` is
-`scribe`. Set it in Filly's plug config (no rebuild):
+Scribe: Filly uses Scribe when its `FILLY_BACKEND` is `scribe`. Set it in
+Filly's plug config (no rebuild):
 
 ```json
 { "name": "care_filly_fe", "config": { "FILLY_BACKEND": "scribe" } }
@@ -106,9 +106,8 @@ their user menu's **Filly** page.
 
 - **Filly says the service is not available.** `healthz/` returned 404
   (plugin not loaded: check the compose files and `ADDITIONAL_PLUGS`) or
-  `{"ok": false}` (a model is not set). If the message names care_filly, or
-  the browser calls `/api/care_filly/`, Filly's `FILLY_BACKEND` is not
-  `scribe`.
+  `{"ok": false}` (a model is not set). If the browser never calls
+  `/api/scribe/`, Filly's `FILLY_BACKEND` is not `scribe`.
 - **403 when creating a session.** The user lacks `can_use_filly` in that
   facility, or the Care token expired: its error's code is `token_not_valid`.
   care_fe refreshes the token every 5 minutes and Filly reads it on each

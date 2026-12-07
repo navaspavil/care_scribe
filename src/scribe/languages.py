@@ -19,8 +19,7 @@ logger = logging.getLogger(__name__)
 
 # Always accepted: the frontend offers it in every configuration.
 AUTO_DETECT = "auto"
-# The slugs or names Filly reads its plug config from (care_filly_fe's
-# PLUGIN_ALIASES in src/lib/plugin-config.ts).
+# The slugs or names Filly reads its plug config from.
 FRONTEND_PLUGINS = ("care_filly_fe", "care-filly-fe")
 FRONTEND_KEY = "FILLY_LANGUAGES"
 
